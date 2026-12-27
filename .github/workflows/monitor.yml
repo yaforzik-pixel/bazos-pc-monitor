@@ -1,0 +1,73 @@
+name: Bazoš Gaming PC Monitor
+
+on:
+  schedule:
+    # Каждые 5 минут с 05:00 до 00:55 UTC (06:00–01:55 Прага зимой / 07:00–02:55 Украина зимой)
+    - cron: "*/5 5-23,0 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Режим запуска (once — обычный проход, init — тихая инициализация seen.json, test — тест отправки 2 объявлений)"
+        required: false
+        default: "once"
+        type: choice
+        options:
+          - once
+          - init
+          - test
+
+# Не даём запускам накладываться друг на друга и не убиваем текущий проход на полпути
+concurrency:
+  group: bazos-pc-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Bazoš monitor
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python monitor.py --${{ inputs.mode || 'once' }}
+
+      - name: Commit and push updated seen.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet -- seen.json; then
+            echo "seen.json не изменился — коммит не требуется."
+            exit 0
+          fi
+
+          git add seen.json
+          git commit -m "chore: update seen.json [skip ci]"
+
+          for attempt in 1 2 3; do
+            if git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "seen.json успешно отправлен в репозиторий."
+              exit 0
+            fi
+            echo "Попытка push #${attempt} не удалась, повтор через 3 сек..."
+            sleep 3
+          done
+          exit 1

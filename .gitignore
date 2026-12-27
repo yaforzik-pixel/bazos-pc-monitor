@@ -1,0 +1,16 @@
+# Секреты (никогда не коммитить реальный .env)
+.env
+.env.*
+!.env.example
+
+# Python кэш и виртуальные окружения
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# Временные и системные файлы
+*.tmp
+.DS_Store
