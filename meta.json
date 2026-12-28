@@ -1,7 +1,7 @@
 {
   "last_health_alert_ts": 0,
   "fail_streaks": {
-    "CZ": 3,
+    "CZ": 0,
     "SK": 0
   },
   "migrated_seen_json": true
