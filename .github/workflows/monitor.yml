@@ -1,22 +1,11 @@
 name: Bazoš Gaming PC Monitor
 
 on:
-  schedule:
-    # Каждые 5 минут с 05:00 до 00:55 UTC (06:00–01:55 Прага зимой / 07:00–02:55 Украина зимой)
-    - cron: "*/5 5-23,0 * * *"
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "Режим запуска (once — обычный проход, init — тихая инициализация seen.json, test — тест отправки 2 объявлений)"
-        required: false
-        default: "once"
-        type: choice
-        options:
-          - once
-          - init
-          - test
+  schedule:
+    # Резервное расписание каждые 15 минут (основной запуск — через cron-job.org по workflow_dispatch)
+    - cron: '2,17,32,47 * * * *'
 
-# Не даём запускам накладываться друг на друга и не убиваем текущий проход на полпути
 concurrency:
   group: bazos-pc-monitor
   cancel-in-progress: false
@@ -27,7 +16,7 @@ permissions:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 18
 
     steps:
       - name: Checkout repository
@@ -43,31 +32,40 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run Bazoš monitor
+      - name: Run Bazoš turbo monitor (13 minutes)
         env:
+          PYTHONUNBUFFERED: "1"
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python monitor.py --${{ inputs.mode || 'once' }}
+        run: python monitor.py --minutes 13
 
-      - name: Commit and push updated seen.json
+      - name: Save and push state (seen_ids.json & meta.json)
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git diff --quiet -- seen.json; then
-            echo "seen.json не изменился — коммит не требуется."
+          for f in seen_ids.json meta.json; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
+
+          if git diff --cached --quiet; then
+            echo "Состояние не изменилось — коммит не требуется."
             exit 0
           fi
 
-          git add seen.json
-          git commit -m "chore: update seen.json [skip ci]"
+          git commit -m "chore: update state [skip ci]"
 
+          delays=(2 3 5)
           for attempt in 1 2 3; do
-            if git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}"; then
-              echo "seen.json успешно отправлен в репозиторий."
+            if git pull --rebase -X theirs origin "${{ github.ref_name }}" && git push origin "HEAD:${{ github.ref_name }}"; then
+              echo "Состояние (seen_ids.json, meta.json) успешно отправлено в репозиторий."
               exit 0
             fi
-            echo "Попытка push #${attempt} не удалась, повтор через 3 сек..."
-            sleep 3
+            pause_sec="${delays[$((attempt - 1))]}"
+            echo "Попытка push #${attempt} не удалась, повтор через ${pause_sec} сек..."
+            sleep "${pause_sec}"
           done
           exit 1

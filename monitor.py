@@ -1,88 +1,143 @@
 #!/usr/bin/env python3
 """
-Быстрый и отказоустойчивый мониторинг свежих игровых ПК на Bazoš (Прага и Братислава)
-с локальной фильтрацией, умными тегами и отправкой альбомов фото в Telegram.
+Турбо-мониторинг игровых ПК на Bazoš (CZ/SK) с архитектурой Recall-First,
+отслеживанием снижения цен, 3 уровнями приоритетов Telegram и защитой 24/7 для GitHub Actions.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import html
 import json
 import logging
 import os
 import random
 import re
+import signal
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
-from urllib.parse import urljoin
+from typing import Any, Optional
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
-from dotenv import load_dotenv
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # Резерв, если python-dotenv не установлен в окружении
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
 
 # ---------------------------------------------------------------------------
-# Константы и конфигурация площадок
+# Переключатели поведения и глобальные константы
 # ---------------------------------------------------------------------------
+
+WAKE_ON_TOP = True       # Tier 1 (🚨 ТОП-ЛОТ) всегда со звуком, даже ночью
+SILENT_LOW_TIER = True   # Tier 3 (🟡 ПРОВЕРЬ) всегда без звука (disable_notification=True)
+EUR_TO_CZK_RATE = 25     # Примерный курс пересчёта: 1 € ≈ 25 Kč
+
+PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_SEEN_PATH = BASE_DIR / "seen.json"
+DEFAULT_SEEN_IDS_PATH = BASE_DIR / "seen_ids.json"
+LEGACY_SEEN_PATH = BASE_DIR / "seen.json"
+DEFAULT_META_PATH = BASE_DIR / "meta.json"
+
 MAX_SEEN_IDS = 5000
-
-TELEGRAM_CAPTION_LIMIT = 1024
-TELEGRAM_SAFE_UTF16_LIMIT = 1000  # Запас под суррогатные пары эмодзи и границы слов
 MAX_PHOTOS_PER_AD = 3
+CAPTION_UTF16_LIMIT = 940  # Строгий потолок UTF-16 ДО html.escape() (лимит Telegram = 1024)
+MAX_SEND_FAIL_RETRIES = 3
 
-REQUEST_TIMEOUT = (10, 20)  # (connect, read) сек
-MAX_HTTP_RETRIES = 3
-POLITE_DELAY_RANGE = (1.5, 3.0)  # Пауза между запросами к Bazoš (сек)
-LOOP_INTERVAL_RANGE = (300, 480)  # 5–8 минут между циклами в --loop
+# Тайминги турбо-цикла и антибана
+TURBO_BASE_SLEEP_SEC = 55.0
+TURBO_JITTER_RANGE = (-7.0, 10.0)   # Итого ~48–65 сек между кругами
+POLITE_DELAY_RANGE = (0.8, 2.0)     # Пауза между запросами к страницам и карточкам Bazoš
+REQUEST_TIMEOUT = (10, 20)
+BACKOFF_STEPS_SEC = (30, 60, 120)
+MIN_HTML_BYTES = 2000
+
+# Health-алерт в Telegram
+HEALTH_ALERT_FAIL_STREAK = 4
+HEALTH_ALERT_COOLDOWN_SEC = 3 * 3600  # Не чаще 1 раза в 3 часа
+
+# Свежесть объявлений
+NEW_AD_MAX_AGE_DAYS = 2
+PRICE_DROP_MAX_AGE_DAYS = 7
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 ]
 
 
 @dataclass(frozen=True)
 class MarketConfig:
-    code: str
-    badge: str
+    code: str          # "CZ" | "SK"
+    badge: str         # "CZ 🇨🇿" | "SK 🇸🇰"
+    currency: str      # "Kč" | "€"
     base_url: str
-    category_path: str
-    params: dict[str, str]
+    feed_url: str
+    hlokalita: str
+    humkreis: str
+    min_price: int
+    max_price: int
+    drop_threshold: int
 
 
 MARKETS: tuple[MarketConfig, ...] = (
     MarketConfig(
-        code="cz",
+        code="CZ",
         badge="CZ 🇨🇿",
+        currency="Kč",
         base_url="https://pc.bazos.cz",
-        category_path="/pc/",
-        params={
-            "hlokalita": "11000",  # Прага
-            "humkreis": "25",      # +25 км
-            "cenaod": "13000",     # от 13 000 Kč
-            "cenado": "24500",     # до 24 500 Kč
-        },
+        feed_url="https://pc.bazos.cz/pc/?hledat=&hlokalita=11000&humkreis=35&cenaod=&cenado=&Submit=Hledat&kitx=ano",
+        hlokalita="11000",
+        humkreis="35",
+        min_price=8000,
+        max_price=28500,
+        drop_threshold=1500,
     ),
     MarketConfig(
-        code="sk",
+        code="SK",
         badge="SK 🇸🇰",
+        currency="€",
         base_url="https://pc.bazos.sk",
-        category_path="/pc/",
-        params={
-            "hlokalita": "81101",  # Братислава
-            "humkreis": "25",      # +25 км
-            "cenaod": "550",       # от 550 €
-            "cenado": "950",       # до 950 €
-        },
+        feed_url="https://pc.bazos.sk/pc/?hledat=&hlokalita=81101&humkreis=35&cenaod=&cenado=&Submit=Hledat&kitx=ano",
+        hlokalita="81101",
+        humkreis="35",
+        min_price=320,
+        max_price=1150,
+        drop_threshold=50,
     ),
 )
+
+MARKET_BY_CODE: dict[str, MarketConfig] = {m.code: m for m in MARKETS}
+
+
+# ---------------------------------------------------------------------------
+# Структуры данных
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ParsedPrice:
+    raw: str
+    amount: Optional[int]
+    is_negotiable: bool
+
+
+@dataclass(frozen=True)
+class ParsedDate:
+    display: str
+    age_days: Optional[int]
+    unparsed: bool
 
 
 @dataclass
@@ -91,9 +146,10 @@ class ListingCard:
     ad_id: str
     title: str
     url: str
-    price: str
+    price: ParsedPrice
     city: str
-    date: str
+    date: ParsedDate
+    views: Optional[int] = None
     is_top: bool = False
     snippet: str = ""
     thumb_url: Optional[str] = None
@@ -104,18 +160,50 @@ class ListingCard:
 
 
 @dataclass
+class AnalysisResult:
+    keep: bool
+    drop_reason: Optional[str] = None
+    tier: int = 2
+    tier_label: str = "🟢 НОВЫЙ ПК"
+    signals: list[str] = field(default_factory=list)
+    nuances: list[str] = field(default_factory=list)
+    is_reseller: bool = False
+    is_low_info: bool = False
+    is_maybe_part: bool = False
+    has_top_hardware: bool = False
+
+
+@dataclass
+class ListingCandidate:
+    card: ListingCard
+    trigger: str  # "new" | "retry" | "into_budget" | "price_drop"
+    old_price: Optional[int] = None
+    new_price: Optional[int] = None
+
+
+@dataclass
 class ListingDetail:
     card: ListingCard
     description: str
     photos: list[str] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
+    analysis: AnalysisResult = field(default_factory=lambda: AnalysisResult(keep=True))
+    trigger: str = "new"
+    old_price: Optional[int] = None
+    new_price: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
-# Логирование
+# Логирование и сигналы завершения
 # ---------------------------------------------------------------------------
 
 logger = logging.getLogger("bazos_monitor")
+_STOP_REQUESTED = False
+
+
+def _handle_stop_signal(signum: int, _frame: Any) -> None:
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+    logger.info("Получен сигнал завершения (%s) — корректно завершаем текущий шаг и сохраняем состояние.", signum)
 
 
 def setup_logging() -> None:
@@ -127,236 +215,704 @@ def setup_logging() -> None:
     )
 
 
+def load_local_env(env_path: Path) -> None:
+    """Загружает .env через python-dotenv или встроенный парсер."""
+    if load_dotenv(env_path):
+        return
+    if not env_path.exists():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip("'\"")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except Exception as exc:
+        logger.warning("Не удалось прочитать .env (%s): %s", env_path, exc)
+
+
 # ---------------------------------------------------------------------------
-# Хранилище обработанных ID (seen.json)
+# Атомарное хранилище meta.json и seen_ids.json (с миграцией seen.json)
 # ---------------------------------------------------------------------------
 
 
-class SeenStore:
-    """Хранит последние MAX_SEEN_IDS обработанных ID с атомарным сохранением на диск."""
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, path)
 
-    def __init__(self, path: Path = DEFAULT_SEEN_PATH, max_items: int = MAX_SEEN_IDS) -> None:
+
+class MetaStore:
+    def __init__(self, path: Path = DEFAULT_META_PATH) -> None:
         self.path = path
-        self.max_items = max_items
-        self._items: list[str] = []
-        self._set: set[str] = set()
+        self.data: dict[str, Any] = {
+            "last_health_alert_ts": 0,
+            "fail_streaks": {"CZ": 0, "SK": 0},
+            "migrated_seen_json": False,
+        }
         self.load()
 
     def load(self) -> None:
         if not self.path.exists():
-            self._items = []
-            self._set = set()
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                deduped: list[str] = []
-                seen_local: set[str] = set()
-                for item in raw:
-                    val = str(item).strip()
-                    if val and val not in seen_local:
-                        deduped.append(val)
-                        seen_local.add(val)
-                self._items = deduped[-self.max_items :]
-                self._set = set(self._items)
-            else:
-                logger.warning("Файл %s имеет неожиданный формат, начинаем с пустого списка.", self.path)
-                self._items = []
-                self._set = set()
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+                if not isinstance(self.data.get("fail_streaks"), dict):
+                    self.data["fail_streaks"] = {"CZ": 0, "SK": 0}
         except Exception as exc:
-            logger.warning("Не удалось прочитать %s (%s), начинаем с пустого списка.", self.path, exc)
-            self._items = []
-            self._set = set()
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def is_seen(self, card: ListingCard) -> bool:
-        return card.unique_key in self._set or card.ad_id in self._set
-
-    def add(self, card: ListingCard, save: bool = True) -> bool:
-        key = card.unique_key
-        if self.is_seen(card):
-            return False
-        self._items.append(key)
-        self._set.add(key)
-        if len(self._items) > self.max_items:
-            overflow = len(self._items) - self.max_items
-            removed = self._items[:overflow]
-            self._items = self._items[overflow:]
-            for old_key in removed:
-                self._set.discard(old_key)
-        if save:
-            self.save()
-        return True
+            logger.warning("Ошибка чтения %s (%s) — используем значения по умолчанию.", self.path, exc)
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(".json.tmp")
-        payload = json.dumps(self._items[-self.max_items :], ensure_ascii=False, indent=2) + "\n"
-        tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, self.path)
+        atomic_write_json(self.path, self.data)
+
+    def get_fail_streak(self, market_code: str) -> int:
+        return int(self.data.setdefault("fail_streaks", {}).get(market_code.upper(), 0))
+
+    def set_fail_streak(self, market_code: str, value: int, save: bool = True) -> None:
+        self.data.setdefault("fail_streaks", {})[market_code.upper()] = max(0, int(value))
+        if save:
+            self.save()
+
+    @property
+    def last_health_alert_ts(self) -> int:
+        return int(self.data.get("last_health_alert_ts", 0) or 0)
+
+    def set_last_health_alert_ts(self, ts: int, save: bool = True) -> None:
+        self.data["last_health_alert_ts"] = int(ts)
+        if save:
+            self.save()
+
+
+def normalize_state_key(raw_key: str) -> str:
+    key = str(raw_key).strip()
+    if ":" in key:
+        prefix, rest = key.split(":", 1)
+        if prefix.upper() in ("CZ", "SK"):
+            return f"{prefix.upper()}:{rest.strip()}"
+    return key
+
+
+class SeenStore:
+    """
+    Хранит словарь просмотренных объявлений в seen_ids.json (до 5 000 свежих по last_seen).
+    Автоматически мигрирует старый список seen.json при первом запуске.
+    """
+
+    def __init__(
+        self,
+        path: Path = DEFAULT_SEEN_IDS_PATH,
+        legacy_path: Optional[Path] = LEGACY_SEEN_PATH,
+        meta: Optional[MetaStore] = None,
+        max_items: int = MAX_SEEN_IDS,
+        persist_migration: bool = True,
+    ) -> None:
+        self.path = path
+        self.legacy_path = legacy_path
+        self.meta = meta
+        self.max_items = max_items
+        self._records: dict[str, dict[str, Any]] = {}
+        self.load(persist_migration=persist_migration)
+
+    @staticmethod
+    def _coerce_record(val: Any, fallback_ts: int) -> dict[str, Any]:
+        if not isinstance(val, dict):
+            return {
+                "last_price": None,
+                "sent": True,
+                "sent_price": None,
+                "fail_count": 0,
+                "first_seen": fallback_ts,
+                "last_seen": fallback_ts,
+            }
+        first_seen = int(val.get("first_seen") or fallback_ts)
+        last_seen = int(val.get("last_seen") or first_seen)
+        last_price = val.get("last_price")
+        sent_price = val.get("sent_price")
+        return {
+            "last_price": int(last_price) if isinstance(last_price, (int, float)) else None,
+            "sent": bool(val.get("sent", False)),
+            "sent_price": int(sent_price) if isinstance(sent_price, (int, float)) else None,
+            "fail_count": int(val.get("fail_count", 0) or 0),
+            "first_seen": first_seen,
+            "last_seen": last_seen,
+        }
+
+    def load(self, persist_migration: bool = True) -> None:
+        now_ts = int(time.time())
+        self._records = {}
+
+        if self.path.exists():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        nk = normalize_state_key(k)
+                        if nk:
+                            self._records[nk] = self._coerce_record(v, now_ts)
+                elif isinstance(raw, list):
+                    for item in raw:
+                        nk = normalize_state_key(str(item))
+                        if nk:
+                            self._records[nk] = self._coerce_record(None, now_ts)
+            except Exception as exc:
+                logger.error("Не удалось прочитать %s (%s) — база в памяти не перезаписана.", self.path, exc)
+
+        # Бесшовная миграция старого seen.json
+        already_migrated = bool(self.meta and self.meta.data.get("migrated_seen_json"))
+        should_check_legacy = (
+            self.legacy_path is not None
+            and self.legacy_path.exists()
+            and (not already_migrated or not self._records)
+        )
+        if should_check_legacy and self.legacy_path is not None:
+            migrated_count = self.migrate_legacy_file(self.legacy_path, now_ts=now_ts, save=persist_migration)
+            if self.meta and persist_migration:
+                self.meta.data["migrated_seen_json"] = True
+                self.meta.save()
+            if migrated_count > 0:
+                logger.info(
+                    "Мигрировано %d ID из старого %s в %s (sent=true).",
+                    migrated_count,
+                    self.legacy_path.name,
+                    self.path.name,
+                )
+
+    def migrate_legacy_file(self, legacy_path: Path, now_ts: Optional[int] = None, save: bool = True) -> int:
+        ts = int(now_ts if now_ts is not None else time.time())
+        try:
+            raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Не удалось прочитать старый %s для миграции: %s", legacy_path, exc)
+            return 0
+
+        added = 0
+        items: list[str] = []
+        if isinstance(raw, list):
+            items = [str(x) for x in raw]
+        elif isinstance(raw, dict):
+            items = [str(k) for k in raw.keys()]
+
+        for idx, raw_id in enumerate(items):
+            nk = normalize_state_key(raw_id)
+            if not nk:
+                continue
+            bare = nk.split(":", 1)[1] if ":" in nk else nk
+            if nk in self._records or bare in self._records:
+                continue
+            # Сохраняем относительный порядок при обрезке по last_seen
+            item_ts = ts - (len(items) - idx)
+            self._records[nk] = {
+                "last_price": None,
+                "sent": True,
+                "sent_price": None,
+                "fail_count": 0,
+                "first_seen": item_ts,
+                "last_seen": item_ts,
+            }
+            added += 1
+
+        self._trim()
+        if added > 0 and save:
+            self.save()
+        return added
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def _find_existing_key(self, market_code: str, ad_id: str) -> Optional[str]:
+        m_up = market_code.upper()
+        m_lo = market_code.lower()
+        candidates = (f"{m_up}:{ad_id}", f"{m_lo}:{ad_id}", str(ad_id))
+        for cand in candidates:
+            if cand in self._records:
+                return cand
+        return None
+
+    def get(self, market_code: str, ad_id: str) -> Optional[dict[str, Any]]:
+        found_key = self._find_existing_key(market_code, ad_id)
+        if found_key is None:
+            return None
+        canonical = f"{market_code.upper()}:{ad_id}"
+        rec = self._records[found_key]
+        if found_key != canonical:
+            del self._records[found_key]
+            self._records[canonical] = rec
+        return rec
+
+    def upsert(
+        self,
+        market_code: str,
+        ad_id: str,
+        *,
+        last_price: Optional[int],
+        sent: bool,
+        sent_price: Optional[int],
+        fail_count: int = 0,
+        now_ts: Optional[int] = None,
+        save: bool = False,
+    ) -> dict[str, Any]:
+        ts = int(now_ts if now_ts is not None else time.time())
+        existing = self.get(market_code, ad_id)
+        first_seen = int(existing["first_seen"]) if existing else ts
+        canonical = f"{market_code.upper()}:{ad_id}"
+        rec = {
+            "last_price": last_price,
+            "sent": bool(sent),
+            "sent_price": sent_price,
+            "fail_count": int(fail_count),
+            "first_seen": first_seen,
+            "last_seen": ts,
+        }
+        self._records[canonical] = rec
+        self._trim()
+        if save:
+            self.save()
+        return rec
+
+    def touch(
+        self,
+        market_code: str,
+        ad_id: str,
+        *,
+        last_price: Optional[int] = None,
+        update_price: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        rec = self.get(market_code, ad_id)
+        if rec is None:
+            return None
+        rec["last_seen"] = int(now_ts if now_ts is not None else time.time())
+        if update_price:
+            rec["last_price"] = last_price
+        return rec
+
+    def _trim(self) -> None:
+        if len(self._records) <= self.max_items:
+            return
+        sorted_items = sorted(
+            self._records.items(),
+            key=lambda kv: (int(kv[1].get("last_seen", 0)), kv[0]),
+            reverse=True,
+        )
+        self._records = dict(sorted_items[: self.max_items])
+
+    def save(self) -> None:
+        self._trim()
+        atomic_write_json(self.path, self._records)
 
 
 # ---------------------------------------------------------------------------
-# Фильтрация мусора и умные теги (100% локально)
+# Парсинг цен, дат и просмотров
 # ---------------------------------------------------------------------------
 
-_WHITESPACE_RE = re.compile(r"[\xa0\u200b\t ]+")
+_WHITESPACE_RE = re.compile(r"[\xa0\u200b\u2009\u202f\t ]+")
 
-# 1) Проверка ТОЛЬКО по заголовку (чтобы не банить системники с текстом «перехожу на MacBook» или «без монитора»)
-_TITLE_BAN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("notebook", re.compile(r"\bnotebook\w*", re.IGNORECASE)),
-    ("laptop", re.compile(r"\blaptop\w*", re.IGNORECASE)),
-    ("macbook", re.compile(r"\bmac\s*book\w*", re.IGNORECASE)),
-    ("imac", re.compile(r"\bimac\w*", re.IGNORECASE)),
+_NEGOTIABLE_WORDS = (
+    "dohodou",
+    "nabídněte",
+    "nabidnete",
+    "ponúknite",
+    "ponuknite",
+    "v textu",
+    "v texte",
+    "zdarma",
+)
+
+_PLACEHOLDER_EXACT_PRICES = frozenset({111, 123, 222, 1111, 1234})
+
+
+def normalize_inline(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def parse_price(raw_price: str) -> ParsedPrice:
+    """
+    Умный парсер цен Bazoš CZ/SK:
+    - Различает разделители тысяч (24.500 Kč, 1 050 €) и копейки (799,99 €).
+    - Понимает чешскую/словацкую запись 19 990,- Kč.
+    - Договорные фразы, пустые строки и цены-заглушки (< 150, 111/123/222/1111/1234) помечает is_negotiable=True.
+    """
+    clean_raw = normalize_inline(raw_price or "")
+    if not clean_raw:
+        return ParsedPrice(raw="Dohodou", amount=None, is_negotiable=True)
+
+    lower = clean_raw.lower()
+    if any(word in lower for word in _NEGOTIABLE_WORDS):
+        return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+
+    # Убираем валюту и хвост ",-"
+    stripped = re.sub(r"(?:kč|kc|czk|eur|€)", " ", lower, flags=re.IGNORECASE)
+    stripped = re.sub(r"[.,]\s*[-–—]+\s*$", "", stripped.strip())
+    stripped = stripped.strip()
+
+    num_match = re.search(r"\d[\d\s.,]*", stripped)
+    if not num_match:
+        return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+
+    token = re.sub(r"\s+", "", num_match.group(0)).strip(".,")
+    if not token:
+        return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+
+    # Если в конце [.,] и ровно 1–2 цифры (например 799,99 или 1.050,50) — это дробная часть
+    dec_match = re.search(r"^(.*)[.,](\d{1,2})$", token)
+    try:
+        if dec_match:
+            int_part = re.sub(r"[.,]", "", dec_match.group(1)) or "0"
+            dec_part = dec_match.group(2)
+            value = int(round(float(f"{int_part}.{dec_part}")))
+        else:
+            digits_only = re.sub(r"[.,]", "", token)
+            value = int(digits_only)
+    except ValueError:
+        return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+
+    has_eur = bool(re.search(r"(?:eur|€)", lower, flags=re.IGNORECASE))
+    if has_eur:
+        # В евро (SK) заглушки — <= 15 € (1 €, 5 €, 10 €), круглые 50/100 € и 111/123/222/1111/1234 €,
+        # тогда как реальные дешёвые цены вроде 29 €, 65 €, 125 €, 145 € отсекаются по порогу < 320 €
+        if value <= 15 or value in (50, 100) or value in _PLACEHOLDER_EXACT_PRICES:
+            return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+    else:
+        if value < 150 or value in _PLACEHOLDER_EXACT_PRICES:
+            return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+
+    return ParsedPrice(raw=clean_raw, amount=value, is_negotiable=False)
+
+
+def format_price_with_conversion(price: ParsedPrice, market: MarketConfig) -> str:
+    if price.is_negotiable or price.amount is None:
+        return price.raw or "Dohodou"
+
+    if market.code == "CZ":
+        approx_eur = int(round(price.amount / EUR_TO_CZK_RATE))
+        eur_fmt = f"{approx_eur:,}".replace(",", " ")
+        return f"{price.raw} (~{eur_fmt} €)"
+    else:
+        approx_czk = int(round(price.amount * EUR_TO_CZK_RATE / 100.0) * 100)
+        czk_fmt = f"{approx_czk:,}".replace(",", " ")
+        return f"{price.raw} (~{czk_fmt} Kč)"
+
+
+def format_amount_currency(amount: int, market: MarketConfig) -> str:
+    grouped = f"{amount:,}".replace(",", " ")
+    return f"{grouped} {market.currency}"
+
+
+def parse_listing_date(raw_meta: str, now_prague: Optional[dt.datetime] = None) -> ParsedDate:
+    """
+    Парсит дату объявления ([DD.MM. YYYY], dnes, včera) по часовому поясу Europe/Prague.
+    При нераспознанной дате НЕ отбрасывает объявление, а возвращает unparsed=True.
+    """
+    ref_dt = now_prague.astimezone(PRAGUE_TZ) if now_prague else dt.datetime.now(PRAGUE_TZ)
+    today = ref_dt.date()
+    clean = normalize_inline(raw_meta or "")
+    lower = clean.lower()
+
+    if "dnes" in lower:
+        return ParsedDate(display=today.strftime("%d.%m.%Y"), age_days=0, unparsed=False)
+    if "včera" in lower or "vcera" in lower:
+        yest = today - dt.timedelta(days=1)
+        return ParsedDate(display=yest.strftime("%d.%m.%Y"), age_days=1, unparsed=False)
+
+    # Стандартный формат Bazoš: - TOP - [28.12. 2026] или [5.1. 2027]
+    bracket_match = re.search(r"\[([^\]]+)\]", clean)
+    candidate = bracket_match.group(1) if bracket_match else clean
+
+    d_match = re.search(r"(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})", candidate)
+    if d_match:
+        day, month, year = int(d_match.group(1)), int(d_match.group(2)), int(d_match.group(3))
+        try:
+            parsed_d = dt.date(year, month, day)
+            age = max(0, (today - parsed_d).days)
+            return ParsedDate(display=f"{day:02d}.{month:02d}.{year}", age_days=age, unparsed=False)
+        except ValueError:
+            pass
+
+    fallback_label = clean.strip(" -") or "неизвестно"
+    return ParsedDate(display=fallback_label, age_days=None, unparsed=True)
+
+
+def parse_views(raw_views: str) -> Optional[int]:
+    if not raw_views:
+        return None
+    cleaned = normalize_inline(raw_views)
+    m = re.search(r"(\d[\d\s]*)", cleaned)
+    if not m:
+        return None
+    digits = re.sub(r"\s+", "", m.group(1))
+    return int(digits) if digits.isdigit() else None
+
+
+# ---------------------------------------------------------------------------
+# Фильтрация Recall-First, умные сигналы и 3 уровня приоритетов
+# ---------------------------------------------------------------------------
+
+# 4.1 Скупка / поиск (только заголовок, если нет prodám / predám)
+_WANTED_TITLE_RE = re.compile(
+    r"\b(?:koup[íi]m|k[úu]pim|sh[áa]n[íi]m|hled[áa]m|hľad[áa]m|hlad[áa]m|popt[áa]v[áa]m)\b",
+    re.IGNORECASE,
+)
+_SELLING_TITLE_RE = re.compile(r"\b(?:prod[áa]m|pred[áa]m)\b", re.IGNORECASE)
+
+# 4.2 Явный не-ПК в заголовке
+_NON_PC_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("notebook", re.compile(r"\b(?:notebook\w*|laptop\w*)\b", re.IGNORECASE)),
+    ("macbook", re.compile(r"\bmac\s*book\w*\b", re.IGNORECASE)),
+    ("imac", re.compile(r"\bimac\w*\b", re.IGNORECASE)),
     ("mac mini", re.compile(r"\bmac\s+mini\b", re.IGNORECASE)),
     ("mac studio", re.compile(r"\bmac\s+studio\b", re.IGNORECASE)),
-    ("ps5", re.compile(r"\bps5\b", re.IGNORECASE)),
-    ("ps4", re.compile(r"\bps4\b", re.IGNORECASE)),
-    ("xbox", re.compile(r"\bxbox\w*", re.IGNORECASE)),
-    ("steam deck", re.compile(r"\bsteam\s*deck\w*", re.IGNORECASE)),
-    ("elitedesk", re.compile(r"\belitedesk\w*", re.IGNORECASE)),
-    ("optiplex", re.compile(r"\boptiplex\w*", re.IGNORECASE)),
-    ("thinkcentre", re.compile(r"\bthinkcentre\w*", re.IGNORECASE)),
-    ("prodesk", re.compile(r"\bprodesk\w*", re.IGNORECASE)),
-    ("workstation", re.compile(r"\bworkstation\w*", re.IGNORECASE)),
-    ("server", re.compile(r"\bserver\w*", re.IGNORECASE)),
-    ("pouze grafická", re.compile(r"\bpouze\s+grafick[áa]\b", re.IGNORECASE)),
-    ("samostatně", re.compile(r"\bsamostatn[ěe]\b", re.IGNORECASE)),
-    ("jen deska", re.compile(r"\bjen\s+deska\b", re.IGNORECASE)),
-    ("prodám monitor", re.compile(r"\bprod[áa]m\s+monitor\b", re.IGNORECASE)),
-    ("predám monitor", re.compile(r"\bpred[áa]m\s+monitor\b", re.IGNORECASE)),
-    ("jen monitor", re.compile(r"\bjen\s+monitor\b", re.IGNORECASE)),
-    ("pouze monitor", re.compile(r"\bpouze\s+monitor\b", re.IGNORECASE)),
+    ("ps5", re.compile(r"\bps\s*5\b", re.IGNORECASE)),
+    ("ps4", re.compile(r"\bps\s*4\b", re.IGNORECASE)),
+    ("xbox", re.compile(r"\bxbox\w*\b", re.IGNORECASE)),
+    ("nintendo", re.compile(r"\bnintendo\w*\b", re.IGNORECASE)),
+    ("steam deck", re.compile(r"\bsteam\s*deck\w*\b", re.IGNORECASE)),
+    ("steam frame", re.compile(r"\bsteam\s*frame\w*\b", re.IGNORECASE)),
+    ("meta quest", re.compile(r"\bmeta\s*quest\w*\b", re.IGNORECASE)),
+    ("oculus", re.compile(r"\boculus\w*\b", re.IGNORECASE)),
+    ("vr headset", re.compile(r"\bvr\s*(?:headset\w*|br[ýy]le|okuliare)\b", re.IGNORECASE)),
+    ("valve index", re.compile(r"\bvalve\s*index\b", re.IGNORECASE)),
+    ("pico 4", re.compile(r"\bpico\s*4\b", re.IGNORECASE)),
+    ("htc vive", re.compile(r"\bhtc\s*vive\b", re.IGNORECASE)),
+    ("пустой корпус", re.compile(r"\b(?:pouze|jen|pr[áa]zdn[áa]|iba|pr[áa]zdna)\s+(?:pc\s+)?(?:skř[íi][ňn]|skrinka)\b", re.IGNORECASE)),
+    ("all-in-one", re.compile(r"\b(?:all[\s\-]+in[\s\-]+one|vše\s+v\s+jednom)\b", re.IGNORECASE)),
+    ("intel nuc", re.compile(r"\b(?:intel\s+nuc|nuc)\b", re.IGNORECASE)),
     ("mini pc", re.compile(r"\bmini[\s\-]*pc\b", re.IGNORECASE)),
     ("rack", re.compile(r"\brack\w*\b", re.IGNORECASE)),
-    ("1u", re.compile(r"\b1u\b", re.IGNORECASE)),
-    ("nuc", re.compile(r"\bnuc\b", re.IGNORECASE)),
-    ("thin client", re.compile(r"\bthin[\s\-]*client\w*\b", re.IGNORECASE)),
-    ("atom", re.compile(r"\batom\b", re.IGNORECASE)),
-    ("raspberry", re.compile(r"\braspberry\w*\b", re.IGNORECASE)),
+    ("server", re.compile(r"\bserver\w*\b", re.IGNORECASE)),
 )
 
-_MONITOR_WORD_RE = re.compile(r"\bmonitor\w*", re.IGNORECASE)
-_PC_IN_TITLE_RE = re.compile(
-    r"(?:\bpc\b|alzapc|gamingpc|hern[iíý]pc|počítač|pocitac)",
-    re.IGNORECASE,
-)
-
-# 2) Бронь, продано или продажа без видеокарты
-_NEGATED_RESERVE_RE = re.compile(
-    r"\b(?:žádn\w*|zadn\w*|žiadn\w*|ziadn\w*|bez|ne)\s+rezerv\w*",
-    re.IGNORECASE,
-)
-_SOLD_OR_RESERVED_RE = re.compile(
-    r"\b(?:"
-    r"rezerv(?:[aá]c[eií]\w*|ovan\w*|ov[áa]n\w*|[ée])?"
-    r"|zamluven\w*"
-    r"|prod[áa]no"
-    r"|predan[ée]"
-    r")\b",
-    re.IGNORECASE,
-)
-_NO_GPU_RE = re.compile(
-    r"\bbez\s+(?:dedikovan[ée]j?\s+|samostatn[ée]j?\s+)?(?:"
-    r"grafick[ée]j?\s+karty"
-    r"|gpu"
-    r"|gk"
-    r"|grafik[yi]"
-    r"|grafi[cč]ky"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# 3) Откровенное старьё (CPU и GPU отдельно, чтобы защита по мощной GPU не пропускала Xeon)
-_OLD_CPU_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Xeon", re.compile(r"\bxeon\w*\b", re.IGNORECASE)),
-    ("Ryzen 5 2600", re.compile(r"\bryzen[\s\-]*5[\s\-]*2600\b", re.IGNORECASE)),
-    ("Ryzen 5 3600", re.compile(r"\bryzen[\s\-]*5[\s\-]*3600\b", re.IGNORECASE)),
-    ("Ryzen 5 5500", re.compile(r"\bryzen[\s\-]*5[\s\-]*5500\b", re.IGNORECASE)),
-)
-
-_OLD_GPU_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("GTX 1050", re.compile(r"\bgtx[\s\-]*1050(?:[\s\-]*ti)?\b", re.IGNORECASE)),
-    ("GTX 1060", re.compile(r"\bgtx[\s\-]*1060\b", re.IGNORECASE)),
-    ("GTX 1070", re.compile(r"\bgtx[\s\-]*1070(?:[\s\-]*ti)?\b", re.IGNORECASE)),
-    ("GTX 1080", re.compile(r"\bgtx[\s\-]*1080(?:[\s\-]*ti)?\b", re.IGNORECASE)),
-    ("GTX 1650", re.compile(r"\bgtx[\s\-]*1650(?:[\s\-]*super)?\b", re.IGNORECASE)),
-    ("GTX 1660", re.compile(r"\bgtx[\s\-]*1660(?:[\s\-]*(?:ti|super))?\b", re.IGNORECASE)),
-    ("RTX 2060", re.compile(r"\brtx[\s\-]*2060(?:[\s\-]*super)?\b", re.IGNORECASE)),
-    ("RTX 3050", re.compile(r"\brtx[\s\-]*3050\b", re.IGNORECASE)),
-    ("RX 570", re.compile(r"\brx[\s\-]*570\b", re.IGNORECASE)),
-    ("RX 580", re.compile(r"\brx[\s\-]*580\b", re.IGNORECASE)),
-    ("RX 590", re.compile(r"\brx[\s\-]*590\b", re.IGNORECASE)),
-    ("RX 6500", re.compile(r"\brx[\s\-]*6500(?:[\s\-]*xt)?\b", re.IGNORECASE)),
-)
-
-# Актуальные мощные видеокарты для защиты от ложного срабатывания (например, «быстрее старой GTX 1080, стоит RTX 4060»)
-_MODERN_GPU_RE = re.compile(
-    r"\b(?:"
-    r"rtx[\s\-]*(?:3070|3080|3090|4060|4070|4080|4090|5060|5070|5080)(?:[\s\-]*(?:ti|super))*"
-    r"|rx[\s\-]*(?:6700|6750|6800|6900|7700|7800|7900|9060|9070)(?:[\s\-]*xtx?)?"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# 4) Умные теги
-_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AM5", re.compile(r"\bam5\b", re.IGNORECASE)),
-    ("DDR5", re.compile(r"\bddr5\b", re.IGNORECASE)),
-    ("7800X3D", re.compile(r"\b7800[\s\-]*x3d\b", re.IGNORECASE)),
-    ("9600X", re.compile(r"\b9600[\s\-]*x\b", re.IGNORECASE)),
-    ("7500F", re.compile(r"\b7500[\s\-]*f\b", re.IGNORECASE)),
-    (
-        "7600",
-        re.compile(
-            r"(?<!i5-)(?<!i5 )(?<!i7-)(?<!i7 )\b7600[\s\-]*x?\b(?![\s\-]*(?:xt|mhz|mt)\b)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "7700",
-        re.compile(
-            r"(?<!i7-)(?<!i7 )(?<!rx )(?<!rx-)\b7700[\s\-]*x?\b(?![\s\-]*(?:xt|k|hq|mhz|mt)\b)",
-            re.IGNORECASE,
-        ),
-    ),
-    ("5800X3D", re.compile(r"\b5800[\s\-]*x3d\b", re.IGNORECASE)),
-    ("5700X3D", re.compile(r"\b5700[\s\-]*x3d\b", re.IGNORECASE)),
-    ("RTX 4070", re.compile(r"\b(?:rtx[\s\-]*)?4070(?:[\s\-]*(?:ti|super))*\b(?![\s\-]*mhz\b)", re.IGNORECASE)),
-    ("RTX 4060 Ti", re.compile(r"\b(?:rtx[\s\-]*)?4060[\s\-]*ti\b", re.IGNORECASE)),
-    ("RTX 3080", re.compile(r"\b(?:rtx[\s\-]*)?3080(?:[\s\-]*ti)?\b(?![\s\-]*mhz\b)", re.IGNORECASE)),
-    ("RTX 3070", re.compile(r"\b(?:rtx[\s\-]*)?3070(?:[\s\-]*ti)?\b(?![\s\-]*mhz\b)", re.IGNORECASE)),
-    ("RX 7800 XT", re.compile(r"\b(?:rx[\s\-]*)?7800[\s\-]*xt\b", re.IGNORECASE)),
-    ("RX 7700 XT", re.compile(r"\b(?:rx[\s\-]*)?7700[\s\-]*xt\b", re.IGNORECASE)),
-    ("RX 6800", re.compile(r"\b(?:rx[\s\-]*)?6800(?:[\s\-]*xt)?\b(?![\s\-]*(?:mhz|mt|k)\b)", re.IGNORECASE)),
-    ("RX 6700 XT", re.compile(r"\b(?:rx[\s\-]*)?6700[\s\-]*xt\b", re.IGNORECASE)),
-    ("32GB", re.compile(r"(?:\b32[\s\-]*gb\b|\b2\s*[x×]\s*16[\s\-]*gb\b)", re.IGNORECASE)),
-    ("белый", re.compile(r"\b(?:bíl[ýáé]|biel[yae]|white)\b", re.IGNORECASE)),
-    ("Lian Li", re.compile(r"\blian[\s\-]*li\b", re.IGNORECASE)),
-    ("akvárko", re.compile(r"\bakv[aá]r(?:ko|i\w*|ium)\b", re.IGNORECASE)),
-)
-
-_RESELLER_RE = re.compile(
+# Слова о настольном ПК / обмене, которые спасают заголовок от бана по не-ПК словам
+_DESKTOP_RESCUE_TITLE_RE = re.compile(
     r"(?:"
-    r"\bfakt[uú]r[auy]?\b"
-    r"|\bdph\b"
-    r"|\bz[áa]ruka\s*(?:24|12)\b"
-    r"|\borientačn[íé]\s*fps\b"
-    r"|\bsklad(?:em|om)\b"
-    r"|\bičo\b"
-    r"|\bs\.\s*r\.\s*o\."
-    r"|\bvystav[íi]m\s+doklad\b"
-    r"|\b(?:v[íi]ce\s+kus[ůu]|viac\s+kusov)\b"
-    r"|\b(?:dalš[íi]\s+inzer[áa]ty|ďalšie\s+inzer[áa]ty)\b"
+    r"\bhern[íiýy]\s*pc\b"
+    r"|\bgaming\s*pc\b"
+    r"|\bpc\s+sestav\w*\b"
+    r"|\bpc\s+zostav\w*\b"
+    r"|\bpočítač\w*\b"
+    r"|\bpocitac\w*\b"
+    r"|\bdesktop\w*\b"
+    r"|\bvym[ěe]n[íi]m\s+za\b"
+    r"|\bv[ýy]m[ěe]na\s+za\b"
     r")",
     re.IGNORECASE,
 )
 
+# 4.3 Отдельная комплектующая в заголовке
+_ANY_PC_WORD_TITLE_RE = re.compile(
+    r"(?:\bpc\b|alzapc|gamingpc|hern[íiýy]pc|\bpočítač\w*\b|\bpocitac\w*\b|\bsestav\w*\b|\bzostav\w*\b|\bbedn[auy]\b)",
+    re.IGNORECASE,
+)
+# Предлог перед PC ("RAM do PC", "Monitor k PC", "Zdroj pro PC") — повод пометить "возможно деталь", а не считать полноценным ПК без пометки
+_PREPOSITION_PC_ONLY_RE = re.compile(
+    r"\b(?:do|pro|pre|k|ku|na)\s+(?:stoln[íiý]ho?\s+)?(?:pc|počítač\w*|pocitac\w*)\b",
+    re.IGNORECASE,
+)
+
+_PART_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("RAM", re.compile(r"(?:\bram\b|operačn[íi]\s+pam[ěe][ťt]|pam[äa][ťt]\s+ram|\bddr[345]\b|\bsodimm\b)", re.IGNORECASE)),
+    ("SSD/HDD", re.compile(r"(?:\bssd\b|\bhdd\b|\bnvme\b|pevn[ýy]\s+disk)", re.IGNORECASE)),
+    ("GPU", re.compile(r"(?:grafick[áaúu]\s+kart\w*|\bgpu\b)", re.IGNORECASE)),
+    ("CPU", re.compile(r"(?:\bprocesor\w*\b)", re.IGNORECASE)),
+    ("PSU", re.compile(r"(?:\bzdroj\b|\bpsu\b)", re.IGNORECASE)),
+    ("Monitor", re.compile(r"(?:\bmonitor\w*\b)", re.IGNORECASE)),
+    ("Motherboard", re.compile(r"(?:z[áa]kladn[íi]\s+desk\w*|matičn[áa]\s+dosk\w*|\bmotherboard\b|\bmainboard\b)", re.IGNORECASE)),
+    ("Case", re.compile(r"(?:\bskř[íi][ňn]\w*\b|\bskrink[auy]\b)", re.IGNORECASE)),
+    ("Peripherals", re.compile(r"(?:\bkl[áa]vesnic\w*\b|\bmyš\w*\b|\bsluch[áa]tk\w*\b|\bsl[úu]chadl\w*\b)", re.IGNORECASE)),
+)
+
+# Признаки полноценного набора железа в заголовке без слова "PC" (например "5600X / RTX 3070 / 32GB RAM / 1TB SSD")
+_TITLE_HAS_CPU_MODEL_RE = re.compile(
+    r"\b(?:ryzen|r[579]\s*\d{4}|i[3579][\s\-]*\d{4,5}|[3579]\d00x?(?:3d|f)?|ultra\s*[579])\b",
+    re.IGNORECASE,
+)
+_TITLE_HAS_GPU_MODEL_RE = re.compile(
+    r"\b(?:rtx[\s\-]*\d{4}|gtx[\s\-]*\d{3,4}|rx[\s\-]*\d{3,4}|arc[\s\-]*[ab]\d{3})\b",
+    re.IGNORECASE,
+)
+
+# 4.4 Древний офисный хлам в заголовке (спасается наличием современного железа в title + desc)
+_ANCIENT_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("DDR3", re.compile(r"\bddr3\w*\b", re.IGNORECASE)),
+    ("Core 2", re.compile(r"\bcore\s*2\b", re.IGNORECASE)),
+    ("OptiPlex", re.compile(r"\boptiplex\w*\b", re.IGNORECASE)),
+    ("ThinkCentre", re.compile(r"\bthinkcentre\w*\b", re.IGNORECASE)),
+    ("EliteDesk", re.compile(r"\belitedesk\w*\b", re.IGNORECASE)),
+    ("ProDesk", re.compile(r"\bprodesk\w*\b", re.IGNORECASE)),
+    ("Xeon", re.compile(r"\bxeon\w*\b", re.IGNORECASE)),
+    ("старая GTX", re.compile(r"\bgtx[\s\-]*(?:[679]\d0|1050)(?:[\s\-]*ti)?\b", re.IGNORECASE)),
+    ("старая RX", re.compile(r"\brx[\s\-]*(?:470|480|550|560|570)\b", re.IGNORECASE)),
+)
+
+_MODERN_RESCUE_RE = re.compile(
+    r"(?:"
+    r"\brtx(?:[\s\-]*[2345]\d{3})?\b"
+    r"|\brx[\s\-]*[679]\d{2,3}\b"
+    r"|\barc[\s\-]+[ab]?\d{3}\b"
+    r"|\b(?:ddr5|am5|core\s+ultra|[579]\d00[\s\-]*x3d)\b"
+    r"|\b(?:12400|12600|12700|12900|13400|13600|13700|13900|14400|14600|14700|14900)[fk]?\b"
+    r"|(?<!i5-)(?<!i5 )(?<!i3-)(?<!i3 )(?<!i7-)(?<!i7 )\b(?:5600|5700|5800|7500|7600|7700|7800|9600|9700|9800)[fxg]?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Вырезание фраз про будущий апгрейд или прошлую комплектацию до конца предложения/скобки перед поиском 🔥 Сигналы
+_UPGRADE_OR_PAST_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\bpodporuje\b"
+    r"|\bupgrade\b"
+    r"|\bupgradu\b"
+    r"|\blze\s+osadit\b"
+    r"|\bd[áa]\s+s[ea]\s+osadi[tť]\b"
+    r"|\bmožnost\s+osadit\b"
+    r"|\bmožnosť\s+osadiť\b"
+    r"|\bmožnost\s+upgradu\b"
+    r"|\bmožnosť\s+upgradu\b"
+    r"|\bp[ůu]vodn[ěe]\b"
+    r"|\bp[ôo]vodne\b"
+    r"|\bdř[íi]ve\b"
+    r"|\bpredt[ýy]m\b"
+    r")[^.!?\n;)]*",
+    re.IGNORECASE,
+)
+
+# Умные сигналы: (label, regex, is_tier1_hardware)
+# Важно: RX 7600 и Ryzen 5 7600 строго разведены!
+_GPU_SIGNAL_SPECS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+    ("RTX 5080", re.compile(r"\b(?:rtx[\s\-]*)?5080\b(?![\s\-]*mhz\b)", re.IGNORECASE), True),
+    ("RTX 5070 Ti", re.compile(r"\b(?:rtx[\s\-]*)?5070[\s\-]*ti\b", re.IGNORECASE), True),
+    ("RTX 5070", re.compile(r"\b(?:rtx[\s\-]*)?5070\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), True),
+    ("RTX 5060 Ti", re.compile(r"\b(?:rtx[\s\-]*)?5060[\s\-]*ti\b", re.IGNORECASE), True),
+    ("RTX 4080", re.compile(r"\b(?:rtx[\s\-]*)?4080(?:[\s\-]*s(?:uper)?)?\b", re.IGNORECASE), True),
+    ("RTX 4070 Ti", re.compile(r"\b(?:rtx[\s\-]*)?4070[\s\-]*ti(?:[\s\-]*s(?:uper)?)?\b", re.IGNORECASE), True),
+    ("RTX 4070 Super", re.compile(r"\b(?:rtx[\s\-]*)?4070[\s\-]*s(?:uper)?\b", re.IGNORECASE), True),
+    ("RTX 4070", re.compile(r"\b(?:rtx[\s\-]*)?4070\b(?![\s\-]*(?:ti|s(?:uper)?|mhz)\b)", re.IGNORECASE), True),
+    ("RTX 4060 Ti", re.compile(r"\b(?:rtx[\s\-]*)?4060[\s\-]*ti\b", re.IGNORECASE), False),
+    ("RTX 3090", re.compile(r"\b(?:rtx[\s\-]*)?3090(?:[\s\-]*ti)?\b", re.IGNORECASE), True),
+    ("RTX 3080 Ti", re.compile(r"\b(?:rtx[\s\-]*)?3080[\s\-]*ti\b", re.IGNORECASE), True),
+    ("RTX 3080", re.compile(r"\b(?:rtx[\s\-]*)?3080\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), True),
+    ("RTX 3070 Ti", re.compile(r"\b(?:rtx[\s\-]*)?3070[\s\-]*ti\b", re.IGNORECASE), True),
+    ("RTX 3070", re.compile(r"\b(?:rtx[\s\-]*)?3070\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), True),
+    ("RX 9070 XT", re.compile(r"\b(?:rx[\s\-]*)?9070[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 9070", re.compile(r"\b(?:rx[\s\-]*)?9070\b(?![\s\-]*xt\b)", re.IGNORECASE), True),
+    ("RX 9060 XT", re.compile(r"\b(?:rx[\s\-]*)?9060[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 7900", re.compile(r"\b(?:rx[\s\-]*7900(?:[\s\-]*(?:xtx|xt|gre))?|7900[\s\-]*(?:xtx|xt|gre))\b", re.IGNORECASE), True),
+    ("RX 7800 XT", re.compile(r"\b(?:rx[\s\-]*)?7800[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 7700 XT", re.compile(r"\b(?:rx[\s\-]*)?7700[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 6950 XT", re.compile(r"\b(?:rx[\s\-]*)?6950[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 6900 XT", re.compile(r"\b(?:rx[\s\-]*)?6900[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 6800 XT", re.compile(r"\b(?:rx[\s\-]*)?6800[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 6800", re.compile(r"\b(?:rx[\s\-]*)?6800\b(?![\s\-]*(?:xt|mhz|mt|k)\b)", re.IGNORECASE), True),
+    ("RX 6750 XT", re.compile(r"\b(?:rx[\s\-]*)?6750[\s\-]*xt\b", re.IGNORECASE), True),
+    ("RX 6700 XT", re.compile(r"\b(?:rx[\s\-]*)?6700[\s\-]*xt\b", re.IGNORECASE), True),
+    ("Arc B580", re.compile(r"\barc[\s\-]*b580\b", re.IGNORECASE), False),
+)
+
+_CPU_PLATFORM_SIGNAL_SPECS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+    ("AM5", re.compile(r"\bam5\b", re.IGNORECASE), True),
+    ("DDR5", re.compile(r"\bddr5\b", re.IGNORECASE), True),
+    ("9800X3D", re.compile(r"\b9800[\s\-]*x3d\b", re.IGNORECASE), True),
+    ("7800X3D", re.compile(r"\b7800[\s\-]*x3d\b", re.IGNORECASE), True),
+    ("5800X3D", re.compile(r"\b5800[\s\-]*x3d\b", re.IGNORECASE), True),
+    ("5700X3D", re.compile(r"\b5700[\s\-]*x3d\b", re.IGNORECASE), True),
+    ("9600X", re.compile(r"\b9600[\s\-]*x\b", re.IGNORECASE), True),
+    ("7500F", re.compile(r"\b7500[\s\-]*f\b", re.IGNORECASE), True),
+    (
+        "Ryzen 5 7600",
+        re.compile(
+            r"(?:\b(?:ryzen[\s\-]*(?:5[\s\-]*)?|r5[\s\-]*)7600[\s\-]*x?\b(?![\s\-]*xt\b)|(?<!rx-)(?<!rx )\b7600x\b)",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        "Ryzen 7 7700",
+        re.compile(
+            r"(?:\b(?:ryzen[\s\-]*(?:7[\s\-]*)?|r7[\s\-]*)7700[\s\-]*x?\b(?![\s\-]*xt\b)|(?<!rx-)(?<!rx )\b7700x\b)",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    ("Core Ultra", re.compile(r"\b(?:core[\s\-]+)?ultra[\s\-]*[579]\b", re.IGNORECASE), True),
+    ("32GB", re.compile(r"(?:\b32[\s\-]*gb\b|\b2\s*[x×]\s*16[\s\-]*gb\b)", re.IGNORECASE), False),
+    ("64GB", re.compile(r"(?:\b64[\s\-]*gb\b|\b2\s*[x×]\s*32[\s\-]*gb\b|\b4\s*[x×]\s*16[\s\-]*gb\b)", re.IGNORECASE), False),
+    ("белый", re.compile(r"\b(?:bíl[ýáé]|biel[yae]|white)\b", re.IGNORECASE), False),
+    ("Lian Li", re.compile(r"\blian[\s\-]*li\b", re.IGNORECASE), False),
+    ("akvárko", re.compile(r"\bakv[aá]r(?:ko|i\w*|ium)\b", re.IGNORECASE), False),
+)
+
+# Начальные / бюджетные видеокарты (для Tier 3, если нет топового железа)
+_ENTRY_GPU_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("RX 7600", re.compile(r"\b(?:radeon[\s\-]*)?rx[\s\-]*7600(?:[\s\-]*xt)?\b|\bradeon[\s\-]+7600\b", re.IGNORECASE)),
+    ("RX 6600", re.compile(r"\brx[\s\-]*66[05]0(?:[\s\-]*xt)?\b", re.IGNORECASE)),
+    ("RTX 4060", re.compile(r"\brtx[\s\-]*4060\b(?![\s\-]*ti\b)", re.IGNORECASE)),
+    ("RTX 5050", re.compile(r"\brtx[\s\-]*5050\b", re.IGNORECASE)),
+    ("RTX 3050", re.compile(r"\brtx[\s\-]*3050\b", re.IGNORECASE)),
+    ("RTX 20xx", re.compile(r"\brtx[\s\-]*20[678]0(?:[\s\-]*(?:ti|s(?:uper)?))?\b", re.IGNORECASE)),
+    ("GTX 16xx/10xx", re.compile(r"\bgtx[\s\-]*1[06]\d0(?:[\s\-]*(?:ti|s(?:uper)?))?\b", re.IGNORECASE)),
+)
+
+# Распознавание наличия хотя бы какого-то CPU или GPU (чтобы понять, когда инфы мало)
+_ANY_KNOWN_GPU_RE = re.compile(
+    r"\b(?:rtx[\s\-]*\d{4}|gtx[\s\-]*\d{3,4}|rx[\s\-]*\d{3,4}|radeon[\s\-]+\w+|arc[\s\-]*[ab]\d{3}|geforce)\b",
+    re.IGNORECASE,
+)
+_ANY_KNOWN_CPU_RE = re.compile(
+    r"\b(?:ryzen|i[3579][\s\-]*\d{4,5}|core\s+i[3579]|core\s+ultra|ultra\s+[579]|pentium|celeron|athlon|fx[\s\-]*\d{4})\b",
+    re.IGNORECASE,
+)
+
+# Перекуп / сборщик (не банить, а тихо помечать)
+_RESELLER_RE = re.compile(
+    r"(?:"
+    r"uk[áa][zž]kou\s+hrate[lľ]nosti"
+    r"|kupn[íi]\s+smlouv\w*"
+    r"|k[úu]pn\w+\s+zmluv\w*"
+    r"|před[áa]vac[íi]\w*\s+protokol\w*"
+    r"|odovzd[áa]vac[íi]\w*\s+protokol\w*"
+    r"|z[áa]ruk\w*\s+funkčnosti"
+    r"|orientačn[íiýy]\s+(?:v[ýy]kon|fps)"
+    r"|v[ýy]kon\s+v[eo]?\s+hr[áa]ch"
+    r"|dalš[íi]\s+inzer[áa]ty"
+    r"|ďalšie\s+inzer[áa]ty"
+    r"|v[íi]ce\s+kus[ůu]"
+    r"|viac\s+kusov"
+    r"|nov[ěe]\s+(?:postaven\w*|sestaven\w*)"
+    r"|novo\s+(?:postaven\w*|poskladan\w*)"
+    r"|\bfakt[uú]r[auy]?\b"
+    r"|možnost[íi]?\s+odpočtu"
+    r"|odpočet\s+dph"
+    r"|\bdph\b"
+    r"|\bz[áa]ruka\s*(?:24|12)\b"
+    r"|\bsklad(?:em|om)\b"
+    r"|\bičo\b"
+    r"|\bs\.\s*r\.\s*o\."
+    r"|\bvystav[íi]m\s+doklad\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Нюансы и разделение 16GB VRAM vs 16GB RAM
 _RTX_3060TI_RE = re.compile(r"\b3060[\s\-]*ti\b", re.IGNORECASE)
 _RAM_32_OR_MORE_RE = re.compile(
-    r"(?:\b(?:32|48|64|128)[\s\-]*gb\b|\b(?:2|4)\s*[x×]\s*(?:16|32)[\s\-]*gb\b)",
+    r"(?:\b(?:32|48|64|96|128)[\s\-]*gb\b|\b(?:2|4)\s*[x×]\s*(?:16|32)[\s\-]*gb\b)",
+    re.IGNORECASE,
+)
+# Вырезаем упоминания 16GB видеопамяти перед поиском 16GB системной ОЗУ
+_GPU_16GB_VRAM_STRIP_RE = re.compile(
+    r"(?:"
+    r"\b16[\s\-]*gb\s*(?:gddr\d\w*|vram)\b"
+    r"|\b(?:4060[\s\-]*ti|5060[\s\-]*ti|4070[\s\-]*ti[\s\-]*s\w*|5070[\s\-]*ti|4080\w*|5080"
+    r"|6800(?:[\s\-]*xt)?|69[05]0(?:[\s\-]*xt)?|7600[\s\-]*xt|7800[\s\-]*xt|7900[\s\-]*gre"
+    r"|9060[\s\-]*xt|9070(?:[\s\-]*xt)?|a770)(?:[\s\-]+\w+){0,3}?[\s\-]+16[\s\-]*gb\b"
+    r")",
     re.IGNORECASE,
 )
 _RAM_16GB_RE = re.compile(
@@ -364,9 +920,9 @@ _RAM_16GB_RE = re.compile(
     re.IGNORECASE,
 )
 
-_NUANCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("A520", re.compile(r"\ba520m?\b", re.IGNORECASE)),
-    ("H610", re.compile(r"\bh610m?\b", re.IGNORECASE)),
+_BOARD_CPU_NUANCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("плата A520", re.compile(r"\ba520m?\b", re.IGNORECASE)),
+    ("плата H610", re.compile(r"\bh610m?\b", re.IGNORECASE)),
     (
         "Ryzen 7 5700 (без X)",
         re.compile(r"\b(?:ryzen[\s\-]*7|r7)[\s\-]*5700(?![\s\-]*(?:x|x3d|g|ge|xt)\b)\b", re.IGNORECASE),
@@ -374,156 +930,390 @@ _NUANCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def normalize_inline(text: str) -> str:
-    return _WHITESPACE_RE.sub(" ", text).strip()
-
-
-def has_sold_or_reserved(text: str) -> Optional[str]:
-    cleaned = _NEGATED_RESERVE_RE.sub(" ", normalize_inline(text))
-    match = _SOLD_OR_RESERVED_RE.search(cleaned)
-    return match.group(0) if match else None
-
-
-def check_title_trash(title: str) -> Optional[str]:
-    """Быстрая фильтрация по заголовку ДО захода на карточку объявления."""
+def check_title_pre_detail(title: str) -> tuple[bool, Optional[str], bool, Optional[str]]:
+    """
+    Быстрая Recall-First проверка строго по ЗАГОЛОВКУ до загрузки карточки объявления.
+    Возвращает:
+      (keep, drop_reason, maybe_part_warning, ancient_marker_requiring_detail_check)
+    """
     norm_title = normalize_inline(title)
 
-    for label, pattern in _TITLE_BAN_PATTERNS:
+    # 1. Скупка / поиск (если нет prodám / predám)
+    if _WANTED_TITLE_RE.search(norm_title) and not _SELLING_TITLE_RE.search(norm_title):
+        return False, "скупка/поиск в заголовке", False, None
+
+    # 2. Явный не-ПК в заголовке (только если нет слов о настольном ПК или обмене)
+    if not _DESKTOP_RESCUE_TITLE_RE.search(norm_title):
+        for label, pattern in _NON_PC_TITLE_PATTERNS:
+            if pattern.search(norm_title):
+                return False, f"не-ПК в заголовке ({label})", False, None
+
+    # 3. Отдельная комплектующая в заголовке
+    matched_part_cats = [cat for cat, pat in _PART_CATEGORY_PATTERNS if pat.search(norm_title)]
+    maybe_part = False
+    if matched_part_cats:
+        has_pc_word = bool(_ANY_PC_WORD_TITLE_RE.search(norm_title))
+        if not has_pc_word:
+            # Если в заголовке нет слова "PC", но перечислена целая сборка (CPU + GPU или 3+ типа железа) — НЕ баним!
+            is_spec_list_build = (
+                len(matched_part_cats) >= 3
+                or (bool(_TITLE_HAS_CPU_MODEL_RE.search(norm_title)) and bool(_TITLE_HAS_GPU_MODEL_RE.search(norm_title)))
+            )
+            if is_spec_list_build:
+                maybe_part = True
+            else:
+                return False, f"отдельная деталь ({', '.join(matched_part_cats)})", False, None
+        else:
+            # Если слово "PC" присутствует только в предложной форме ("RAM do PC", "Monitor k PC") — пропускаем с предупреждением
+            stripped_prep_pc = _PREPOSITION_PC_ONLY_RE.sub(" ", norm_title)
+            if not _ANY_PC_WORD_TITLE_RE.search(stripped_prep_pc):
+                maybe_part = True
+
+    # 4. Древний офисный хлам в заголовке — окончательно решаем только после проверки title + description!
+    ancient_hit: Optional[str] = None
+    for label, pattern in _ANCIENT_TITLE_PATTERNS:
         if pattern.search(norm_title):
-            return f"заголовок ({label})"
+            ancient_hit = label
+            break
 
-    # Слово "monitor" баним только если в заголовке нет "pc" или "počítač"
-    if _MONITOR_WORD_RE.search(norm_title) and not _PC_IN_TITLE_RE.search(norm_title):
-        return "заголовок (monitor без PC)"
-
-    sold_word = has_sold_or_reserved(norm_title)
-    if sold_word:
-        return f"бронь/продано в заголовке ({sold_word})"
-
-    no_gpu_title = _NO_GPU_RE.search(norm_title)
-    if no_gpu_title:
-        return f"без видеокарты ({no_gpu_title.group(0)})"
-
-    return None
+    return True, None, maybe_part, ancient_hit
 
 
-def check_full_trash(title: str, description: str) -> Optional[str]:
-    """Фильтрация по заголовку и полному тексту описания."""
-    combined = f"{normalize_inline(title)}\n{normalize_inline(description)}"
-
-    sold_word = has_sold_or_reserved(combined)
-    if sold_word:
-        return f"бронь/продано ({sold_word})"
-
-    no_gpu_match = _NO_GPU_RE.search(combined)
-    if no_gpu_match:
-        return f"без видеокарты ({no_gpu_match.group(0)})"
-
-    for label, pattern in _OLD_CPU_PATTERNS:
-        if pattern.search(combined):
-            return f"старый CPU ({label})"
-
-    if not _MODERN_GPU_RE.search(combined):
-        for label, pattern in _OLD_GPU_PATTERNS:
-            if pattern.search(combined):
-                return f"старая GPU ({label})"
-
-    return None
+def strip_upgrade_clauses(text: str) -> str:
+    return _UPGRADE_OR_PAST_CLAUSE_RE.sub(" ", text)
 
 
-def extract_smart_tags(title: str, description: str) -> list[str]:
-    """Собирает неблокирующие умные теги по заголовку и описанию."""
-    combined = f"{normalize_inline(title)}\n{normalize_inline(description)}"
-    tags: list[str] = []
+def analyze_listing(
+    card: ListingCard,
+    description: str,
+    *,
+    trigger: str = "new",
+) -> AnalysisResult:
+    """
+    Полный Recall-First анализ заголовка + описания:
+    - Описание НИКОГДА не банится стоп-словами.
+    - Древний хлам в заголовке банится ТОЛЬКО если ни в заголовке, ни в описании нет современного железа.
+    - Собирает сигналы (после вырезания фраз про апгрейд/прошлое), нюансы, перекупов и определяет Tier 1/2/3.
+    """
+    norm_title = normalize_inline(card.title)
+    norm_desc = normalize_inline(description)
+    combined = f"{norm_title}\n{norm_desc}"
+
+    keep, drop_reason, maybe_part, ancient_hit = check_title_pre_detail(norm_title)
+    if not keep:
+        return AnalysisResult(keep=False, drop_reason=drop_reason)
+
+    if ancient_hit and not _MODERN_RESCUE_RE.search(combined):
+        return AnalysisResult(keep=False, drop_reason=f"древний ПК в заголовке ({ancient_hit})")
+
+    # Копия текста без фраз про будущий апгрейд ("podporuje 5800X3D") и прошлое ("dříve GTX 1060")
+    active_specs_text = strip_upgrade_clauses(combined)
 
     signals: list[str] = []
-    for label, pattern in _SIGNAL_PATTERNS:
-        if pattern.search(combined) and label not in signals:
+    has_top_hw = False
+
+    for label, pattern, is_top in _GPU_SIGNAL_SPECS:
+        if pattern.search(active_specs_text) and label not in signals:
             signals.append(label)
-    if signals:
-        tags.append(f"🔥 Сигналы: {', '.join(signals)}")
+            if is_top:
+                has_top_hw = True
 
-    if _RESELLER_RE.search(combined):
-        tags.append("🏪 Возможно перекуп")
+    for label, pattern, is_top in _CPU_PLATFORM_SIGNAL_SPECS:
+        if pattern.search(active_specs_text) and label not in signals:
+            signals.append(label)
+            if is_top:
+                has_top_hw = True
 
-    if _RTX_3060TI_RE.search(combined):
-        tags.append("💡 3060 Ti — проверить память в GPU-Z (Samsung/Hynix)")
+    # Проверка начальных GPU (включая RX 7600 отдельно от Ryzen 5 7600)
+    entry_gpus: list[str] = []
+    for label, pattern in _ENTRY_GPU_PATTERNS:
+        if pattern.search(active_specs_text):
+            entry_gpus.append(label)
 
+    # Перекуп / сборщик
+    is_reseller = bool(_RESELLER_RE.search(combined))
+
+    # Нюансы
     nuances: list[str] = []
-    for label, pattern in _NUANCE_PATTERNS:
-        if pattern.search(combined) and label not in nuances:
+    if card.date.unparsed:
+        nuances.append("⚠️ дата не распознана")
+    if maybe_part:
+        nuances.append("⚠️ проверь: возможно деталь")
+    if _RTX_3060TI_RE.search(active_specs_text):
+        nuances.append("3060 Ti — проверь память (Samsung/Hynix)")
+
+    for label, pattern in _BOARD_CPU_NUANCE_PATTERNS:
+        if pattern.search(active_specs_text) and label not in nuances:
             nuances.append(label)
-    if _RAM_16GB_RE.search(combined) and not _RAM_32_OR_MORE_RE.search(combined):
-        nuances.append("16GB")
-    if nuances:
-        tags.append(f"⚠️ Нюансы: {', '.join(nuances)}")
 
-    return tags
+    # 16GB VRAM vs 16GB RAM
+    if not _RAM_32_OR_MORE_RE.search(active_specs_text):
+        ram_check_text = _GPU_16GB_VRAM_STRIP_RE.sub(" ", active_specs_text)
+        if _RAM_16GB_RE.search(ram_check_text):
+            nuances.append("16GB RAM")
+
+    # Мало инфы (короткое объявление или не указаны ни CPU, ни GPU)
+    has_any_gpu = bool(_ANY_KNOWN_GPU_RE.search(active_specs_text))
+    has_any_cpu = bool(_ANY_KNOWN_CPU_RE.search(active_specs_text))
+    is_low_info = (not has_any_gpu and not has_any_cpu) or (not has_any_gpu and len(norm_desc) < 70)
+
+    # Классификация Tier 1 / Tier 2 / Tier 3
+    if has_top_hw and not is_reseller and not maybe_part:
+        tier = 1
+        tier_label = "🚨 ТОП-ЛОТ"
+    elif is_reseller or maybe_part or (entry_gpus and not has_top_hw and trigger not in ("into_budget", "price_drop")):
+        tier = 3
+        tier_label = "🟡 ПРОВЕРЬ"
+    else:
+        tier = 2
+        tier_label = "🟢 НОВЫЙ ПК"
+
+    return AnalysisResult(
+        keep=True,
+        tier=tier,
+        tier_label=tier_label,
+        signals=signals,
+        nuances=nuances,
+        is_reseller=is_reseller,
+        is_low_info=is_low_info,
+        is_maybe_part=maybe_part,
+        has_top_hardware=has_top_hw,
+    )
 
 
 # ---------------------------------------------------------------------------
-# HTTP-клиент и парсер Bazoš
+# Логика оценки цены и снижения цены
 # ---------------------------------------------------------------------------
+
+
+def evaluate_card_for_processing(
+    card: ListingCard,
+    existing_rec: Optional[dict[str, Any]],
+) -> tuple[Optional[ListingCandidate], str]:
+    """
+    Решает, нужно ли открывать карточку и отправлять объявление, либо просто обновить базу.
+    Возвращает (ListingCandidate | None, status_code).
+    """
+    market = card.market
+    price = card.price
+    age = card.date.age_days
+
+    # 1) Ранее не виденное объявление
+    if existing_rec is None:
+        if price.is_negotiable:
+            if age is not None and age > NEW_AD_MAX_AGE_DAYS:
+                return None, "old_unseen"
+            return ListingCandidate(card=card, trigger="new"), "candidate_new_negotiable"
+
+        assert price.amount is not None
+        p = price.amount
+        if p < market.min_price:
+            return None, "below_min_price"
+        if p > market.max_price:
+            # Дороже потолка — запомним цену (sent=False), чтобы поймать снижение в бюджет!
+            return None, "above_max_tracked"
+        if age is not None and age > NEW_AD_MAX_AGE_DAYS:
+            return None, "old_unseen"
+        return ListingCandidate(card=card, trigger="new", new_price=p), "candidate_new"
+
+    # 2) Уже есть в seen_ids.json
+    was_sent = bool(existing_rec.get("sent", False))
+    fail_count = int(existing_rec.get("fail_count", 0) or 0)
+    prev_last_price = existing_rec.get("last_price")
+    prev_sent_price = existing_rec.get("sent_price")
+
+    # 2a) Повтор после временного сбоя отправки в Telegram (до 3 попыток)
+    if not was_sent and 0 < fail_count < MAX_SEND_FAIL_RETRIES:
+        in_range = price.is_negotiable or (
+            price.amount is not None and market.min_price <= price.amount <= market.max_price
+        )
+        if in_range and (age is None or age <= NEW_AD_MAX_AGE_DAYS):
+            return ListingCandidate(card=card, trigger="retry", new_price=price.amount), "candidate_retry"
+
+    # 2b) Было дороже потолка (sent=False, last_price > max_price), а теперь опустилось в бюджет!
+    if (
+        not was_sent
+        and isinstance(prev_last_price, int)
+        and prev_last_price > market.max_price
+    ):
+        if not price.is_negotiable and price.amount is not None:
+            p = price.amount
+            if market.min_price <= p <= market.max_price:
+                if age is None or age <= PRICE_DROP_MAX_AGE_DAYS:
+                    return (
+                        ListingCandidate(
+                            card=card,
+                            trigger="into_budget",
+                            old_price=prev_last_price,
+                            new_price=p,
+                        ),
+                        "candidate_into_budget",
+                    )
+                return None, "into_budget_too_old"
+        elif price.is_negotiable and (age is None or age <= PRICE_DROP_MAX_AGE_DAYS):
+            return (
+                ListingCandidate(
+                    card=card,
+                    trigger="into_budget",
+                    old_price=prev_last_price,
+                    new_price=None,
+                ),
+                "candidate_into_budget_negotiable",
+            )
+        return None, "still_above_or_out"
+
+    # 2c) Уже отправлялось (sent=True), проверяем существенное снижение цены (>= 1500 Kč / >= 50 €)
+    if was_sent and not price.is_negotiable and price.amount is not None:
+        ref_price = prev_sent_price if isinstance(prev_sent_price, int) else prev_last_price
+        p = price.amount
+        if (
+            isinstance(ref_price, int)
+            and market.min_price <= p <= market.max_price
+            and (ref_price - p) >= market.drop_threshold
+        ):
+            if age is None or age <= PRICE_DROP_MAX_AGE_DAYS:
+                return (
+                    ListingCandidate(
+                        card=card,
+                        trigger="price_drop",
+                        old_price=ref_price,
+                        new_price=p,
+                    ),
+                    "candidate_price_drop",
+                )
+            return None, "price_drop_too_old"
+
+    return None, "already_seen"
+
+
+# ---------------------------------------------------------------------------
+# HTTP-клиент Bazoš с защитой от мягких блокировок
+# ---------------------------------------------------------------------------
+
+
+class SoftBlockError(RuntimeError):
+    """Сигнализирует о HTTP 403/429/503, капче, подозрительном редиректе или пустой выдаче стр. 1."""
+
+
+_CAPTCHA_MARKERS_RE = re.compile(
+    r"(?:g-recaptcha|cf-turnstile|hcaptcha|ov[ěe]řen[íi]\s+že\s+nejste\s+robot|verify\s+you\s+are\s+human)",
+    re.IGNORECASE,
+)
+
+
+def decode_response_html(resp: requests.Response) -> str:
+    """Надёжное декодирование HTML без поломки чешской/словацкой диакритики."""
+    raw = resp.content
+    ct = resp.headers.get("Content-Type", "")
+    m = re.search(r"charset=([\w\-]+)", ct, re.IGNORECASE)
+    if m:
+        enc = m.group(1).strip().lower()
+        try:
+            return raw.decode(enc, errors="replace")
+        except LookupError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+def ensure_location_params(url: str, market: MarketConfig) -> str:
+    """Гарантирует сохранение hlokalita и humkreis при переходе на страницы пагинации."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    changed = False
+    if qs.get("hlokalita", [""])[0] != market.hlokalita:
+        qs["hlokalita"] = [market.hlokalita]
+        changed = True
+    if qs.get("humkreis", [""])[0] != market.humkreis:
+        qs["humkreis"] = [market.humkreis]
+        changed = True
+    if not changed:
+        return url
+    new_query = urlencode(qs, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
 
 
 class BazosScraper:
     def __init__(self, polite_delay: tuple[float, float] = POLITE_DELAY_RANGE) -> None:
         self.polite_delay = polite_delay
-        self._last_request_ts: float = 0.0
-        self.session = requests.Session()
-        self.session.headers.update(
+        self._last_req_mono: float = 0.0
+        self.session: requests.Session = self._create_session()
+
+    @staticmethod
+    def _create_session() -> requests.Session:
+        sess = requests.Session()
+        sess.headers.update(
             {
                 "User-Agent": random.choice(USER_AGENTS),
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                "Accept-Language": "cs-CZ,cs;q=0.9,sk-SK;q=0.8,sk;q=0.7,en-US;q=0.6,en;q=0.5",
-                "Connection": "keep-alive",
+                "Accept-Language": "cs-CZ,cs;q=0.9,sk;q=0.8,en;q=0.5",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
                 "Upgrade-Insecure-Requests": "1",
+                "Connection": "keep-alive",
             }
         )
+        return sess
 
-    def _wait_politely(self) -> None:
-        if self._last_request_ts > 0:
-            elapsed = time.monotonic() - self._last_request_ts
+    def reset_session(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self.session = self._create_session()
+
+    def _sleep_politely(self) -> None:
+        if self._last_req_mono > 0:
+            elapsed = time.monotonic() - self._last_req_mono
             target = random.uniform(*self.polite_delay)
             if elapsed < target:
                 time.sleep(target - elapsed)
 
-    def fetch_html(self, url: str, params: Optional[dict[str, str]] = None) -> Optional[str]:
-        for attempt in range(1, MAX_HTTP_RETRIES + 1):
-            self._wait_politely()
-            try:
-                resp = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT)
-                self._last_request_ts = time.monotonic()
+    def fetch_page(
+        self,
+        url: str,
+        market: MarketConfig,
+        *,
+        allow_404: bool = False,
+    ) -> Optional[tuple[str, str]]:
+        """
+        Возвращает (html_text, final_url).
+        Бросает SoftBlockError при сетевом сбое, 403/429/5xx, капче, чужом редиректе или HTML < 2000 байт.
+        """
+        self._sleep_politely()
+        try:
+            resp = self.session.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+        except requests.RequestException as exc:
+            self._last_req_mono = time.monotonic()
+            raise SoftBlockError(f"сетевая ошибка: {exc}") from exc
 
-                if resp.status_code == 404:
-                    logger.debug("Страница не найдена (404): %s", resp.url)
-                    return None
+        self._last_req_mono = time.monotonic()
 
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+        if allow_404 and resp.status_code == 404:
+            return None
 
-                resp.raise_for_status()
-                resp.encoding = "utf-8"
-                return resp.text
-            except requests.RequestException as exc:
-                self._last_request_ts = time.monotonic()
-                if attempt < MAX_HTTP_RETRIES:
-                    backoff = 2.0 * attempt + random.uniform(0.4, 1.2)
-                    logger.warning(
-                        "Ошибка запроса %s (попытка %d/%d: %s). Повтор через %.1f сек...",
-                        url,
-                        attempt,
-                        MAX_HTTP_RETRIES,
-                        exc,
-                        backoff,
-                    )
-                    time.sleep(backoff)
-                else:
-                    logger.error("Не удалось загрузить %s после %d попыток: %s", url, MAX_HTTP_RETRIES, exc)
-        return None
+        if resp.status_code in (403, 429, 500, 502, 503, 504) or resp.status_code >= 400:
+            raise SoftBlockError(f"HTTP {resp.status_code} на {url}")
+
+        expected_domain = f"bazos.{market.code.lower()}"
+        final_host = (urlparse(resp.url).hostname or "").lower()
+        if expected_domain not in final_host:
+            raise SoftBlockError(f"подозрительный редирект на {resp.url}")
+
+        if len(resp.content) < MIN_HTML_BYTES:
+            raise SoftBlockError(f"слишком короткий HTML ({len(resp.content)} байт) на {url}")
+
+        html_text = decode_response_html(resp)
+        if _CAPTCHA_MARKERS_RE.search(html_text):
+            raise SoftBlockError(f"обнаружена капча/антибот на {url}")
+
+        return html_text, resp.url
 
     @staticmethod
-    def _parse_cards(html_text: str, market: MarketConfig) -> list[ListingCard]:
+    def parse_feed_cards(
+        html_text: str,
+        market: MarketConfig,
+        now_prague: Optional[dt.datetime] = None,
+    ) -> tuple[list[ListingCard], Optional[str]]:
         soup = BeautifulSoup(html_text, "html.parser")
         cards: list[ListingCard] = []
 
@@ -542,19 +1332,23 @@ class BazosScraper:
             full_url = urljoin(market.base_url, href)
 
             price_el = item.select_one(".inzeratycena")
-            price = normalize_inline(price_el.get_text(" ", strip=True)) if price_el else "Dohodou"
+            raw_price = price_el.get_text(" ", strip=True) if price_el else ""
+            parsed_price = parse_price(raw_price)
 
             lok_el = item.select_one(".inzeratylok")
             lok_lines = [normalize_inline(s) for s in lok_el.stripped_strings] if lok_el else []
-            city = lok_lines[0] if lok_lines else market.code.upper()
+            city = lok_lines[0] if lok_lines else market.code
 
             meta_el = item.select_one(".velikost10")
-            meta_text = meta_el.get_text(" ", strip=True) if meta_el else ""
-            date_match = re.search(r"\[(.*?)\]", meta_text)
-            raw_date = date_match.group(1).strip() if date_match else meta_text.strip(" -")
-            clean_date = re.sub(r"\.\s+", ".", raw_date)
+            raw_meta = meta_el.get_text(" ", strip=True) if meta_el else ""
+            parsed_date = parse_listing_date(raw_meta, now_prague=now_prague)
+            if parsed_date.unparsed:
+                logger.warning("[%s] Не удалось распознать дату '%s' у ID %s", market.code, raw_meta, ad_id)
 
             is_top = item.select_one(".ztop") is not None
+
+            views_el = item.select_one(".inzeratyview")
+            views = parse_views(views_el.get_text(" ", strip=True)) if views_el else None
 
             popis_el = item.select_one(".popis")
             snippet = normalize_inline(popis_el.get_text(" ", strip=True)) if popis_el else ""
@@ -571,216 +1365,312 @@ class BazosScraper:
                     ad_id=ad_id,
                     title=title,
                     url=full_url,
-                    price=price,
+                    price=parsed_price,
                     city=city,
-                    date=clean_date,
+                    date=parsed_date,
+                    views=views,
                     is_top=is_top,
                     snippet=snippet,
                     thumb_url=thumb_url,
                 )
             )
 
-        return cards
-
-    @staticmethod
-    def _find_second_page_url(html_text: str, market: MarketConfig, page1_count: int) -> Optional[str]:
-        """
-        Находит точный URL 2-й страницы из блока .strankovani.
-        Примечание: сейчас Bazoš отдаёт по 40 объявлений на страницу (/pc/ -> 1..40, 2-я стр. -> /pc/40/),
-        а если вернёт 20 на страницу — ссылка '2' укажет на /pc/20/. Если объявлений меньше 1 страницы,
-        ссылки на 2-ю страницу нет (избегаем лишнего 404).
-        """
-        soup = BeautifulSoup(html_text, "html.parser")
+        # Поиск ссылки «Další» / «Ďalšia» на следующую страницу
+        next_url: Optional[str] = None
         pag = soup.select_one(".strankovani")
-        if not pag:
-            return None
+        if pag:
+            for link in pag.select("a"):
+                txt = normalize_inline(link.get_text(" ", strip=True)).lower()
+                href = link.get("href", "").strip()
+                if href and ("dalš" in txt or "ďalš" in txt):
+                    next_url = ensure_location_params(urljoin(market.base_url, href), market)
+                    break
 
-        for link in pag.select("a"):
-            label = link.get_text(strip=True).lower()
-            href = link.get("href", "").strip()
-            if href and label in ("2", "další", "ďalšia"):
-                return urljoin(market.base_url, href)
+        return cards, next_url
 
-        # Резервный расчёт смещения (20 или 40), если блок пагинации нестандартный
-        if page1_count >= 20:
-            offset = 40 if page1_count >= 40 else 20
-            query = "&".join(f"{k}={v}" for k, v in market.params.items())
-            return f"{market.base_url}{market.category_path}{offset}/?{query}"
+    def fetch_market_pages(
+        self,
+        market: MarketConfig,
+        *,
+        force_three_pages: bool = False,
+        now_prague: Optional[dt.datetime] = None,
+    ) -> tuple[list[ListingCard], list[dict[str, Any]]]:
+        """
+        Загружает страницы 1–3 раздела /pc/:
+        - Стр. 1 и Стр. 2 загружаются всегда (если есть ссылка Další/Ďalšia).
+        - На Стр. 3 переходим, если на Стр. 2 ещё есть свежие не-TOP объявления (age_days <= 2 или дата не распознана),
+          либо если на Стр. 2 вообще все карточки были TOP, либо при force_three_pages=True.
+        """
+        page_stats: list[dict[str, Any]] = []
+        all_unique: list[ListingCard] = []
+        seen_in_pass: set[str] = set()
 
-        return None
+        cur_url: Optional[str] = market.feed_url
+        for page_num in (1, 2, 3):
+            if not cur_url or _STOP_REQUESTED:
+                break
 
-    def fetch_market_feed(self, market: MarketConfig) -> list[ListingCard]:
-        """Забирает первые 2 страницы подраздела /pc/ (ровно 2 лёгких запроса на площадку)."""
-        page1_url = f"{market.base_url}{market.category_path}"
-        html1 = self.fetch_html(page1_url, params=market.params)
-        if not html1:
-            return []
+            fetched = self.fetch_page(cur_url, market, allow_404=(page_num > 1))
+            if fetched is None:
+                break
 
-        cards_p1 = self._parse_cards(html1, market)
-        second_page_url = self._find_second_page_url(html1, market, len(cards_p1))
+            html_text, final_url = fetched
+            page_cards, next_url = self.parse_feed_cards(html_text, market, now_prague=now_prague)
 
-        cards_p2: list[ListingCard] = []
-        if second_page_url:
-            html2 = self.fetch_html(second_page_url)
-            if html2:
-                cards_p2 = self._parse_cards(html2, market)
+            if page_num == 1 and len(page_cards) == 0:
+                raise SoftBlockError(f"0 карточек на странице 1 ({final_url})")
 
-        # Дедупликация по ID внутри одной площадки с сохранением порядка ленты
-        unique_cards: list[ListingCard] = []
-        seen_ids: set[str] = set()
-        for card in (*cards_p1, *cards_p2):
-            if card.ad_id not in seen_ids:
-                seen_ids.add(card.ad_id)
-                unique_cards.append(card)
+            new_on_page = 0
+            for c in page_cards:
+                if c.ad_id not in seen_in_pass:
+                    seen_in_pass.add(c.ad_id)
+                    all_unique.append(c)
+                    new_on_page += 1
+
+            non_top_cards = [c for c in page_cards if not c.is_top]
+            fresh_non_top = [
+                c for c in non_top_cards if c.date.age_days is None or c.date.age_days <= NEW_AD_MAX_AGE_DAYS
+            ]
+
+            page_stats.append(
+                {
+                    "page": page_num,
+                    "url": final_url,
+                    "total": len(page_cards),
+                    "new_unique": new_on_page,
+                    "top": len(page_cards) - len(non_top_cards),
+                    "fresh_non_top": len(fresh_non_top),
+                    "next_url": next_url,
+                }
+            )
+
+            if page_num == 2 and not force_three_pages:
+                # Идём на 3-ю страницу, если на 2-й ещё есть свежие не-TOP объявления (или вся 2-я страница забита TOP)
+                should_go_page3 = len(fresh_non_top) > 0 or len(non_top_cards) == 0
+                if not should_go_page3:
+                    break
+
+            cur_url = next_url
 
         logger.info(
-            "[%s] Загружено объявлений из ленты: стр.1=%d, стр.2=%d -> уникальных=%d",
-            market.code.upper(),
-            len(cards_p1),
-            len(cards_p2),
-            len(unique_cards),
+            "[%s] Лента: страниц=%d | уникальных=%d | детали=%s",
+            market.code,
+            len(page_stats),
+            len(all_unique),
+            ", ".join(f"p{s['page']}:{s['total']}(new={s['new_unique']},fresh={s['fresh_non_top']})" for s in page_stats),
         )
-        return unique_cards
+        return all_unique, page_stats
 
     @staticmethod
-    def _clean_description(raw_popis_el: Optional[BeautifulSoup]) -> str:
-        if raw_popis_el is None:
+    def _clean_description(popis_el: Optional[BeautifulSoup]) -> str:
+        if popis_el is None:
             return ""
-
-        # Превращаем <br> в переносы строк перед извлечением текста
-        for br in raw_popis_el.find_all("br"):
+        for br in popis_el.find_all("br"):
             br.replace_with("\n")
-
-        raw_text = raw_popis_el.get_text()
-        raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-
-        cleaned_lines = [
-            clean_line
-            for line in raw_text.split("\n")
-            if (clean_line := normalize_inline(line))
-        ]
-        return "\n".join(cleaned_lines)
+        raw = popis_el.get_text().replace("\r\n", "\n").replace("\r", "\n")
+        lines = [clean_ln for ln in raw.split("\n") if (clean_ln := normalize_inline(ln))]
+        return "\n".join(lines)
 
     @staticmethod
     def _extract_photos(soup: BeautifulSoup, card: ListingCard) -> list[str]:
         photos: list[str] = []
-
-        # 1. Полноразмерные изображения из карусели Flickity на странице объявления
         for img in soup.select("img.carousel-cell-image"):
             candidate = (img.get("data-flickity-lazyload") or img.get("src") or "").strip()
             if not candidate or "empty.gif" in candidate or "bazos.svg" in candidate:
                 continue
-            full_img_url = urljoin(card.market.base_url, candidate)
-            if full_img_url not in photos:
-                photos.append(full_img_url)
+            full_img = urljoin(card.market.base_url, candidate)
+            if full_img not in photos:
+                photos.append(full_img)
             if len(photos) >= MAX_PHOTOS_PER_AD:
                 return photos
 
-        # 2. Фоллбэк на og:image
         if not photos:
-            og_img = soup.select_one('meta[property="og:image"]')
-            content = og_img.get("content", "").strip() if og_img else ""
+            og = soup.select_one('meta[property="og:image"]')
+            content = og.get("content", "").strip() if og else ""
             if content and "/img/" in content and "empty.gif" not in content:
                 photos.append(urljoin(card.market.base_url, content))
 
-        # 3. Фоллбэк на превью с карточки (замена миниатюры /img/1t/ на полный размер /img/1/)
         if not photos and card.thumb_url:
             photos.append(card.thumb_url.replace("/img/1t/", "/img/1/"))
 
         return photos[:MAX_PHOTOS_PER_AD]
 
-    def fetch_listing_detail(self, card: ListingCard) -> Optional[ListingDetail]:
-        html_text = self.fetch_html(card.url)
-        if not html_text:
+    def fetch_detail(self, candidate: ListingCandidate) -> Optional[ListingDetail]:
+        card = candidate.card
+        fetched = self.fetch_page(card.url, card.market, allow_404=True)
+        if fetched is None:
+            logger.info("[%s] Объявление %s уже удалено (404).", card.market.code, card.ad_id)
             return None
 
+        html_text, _ = fetched
         soup = BeautifulSoup(html_text, "html.parser")
 
-        # Уточняем полный заголовок со страницы объявления (на карточке длинный заголовок иногда режется)
         h1 = soup.select_one("h1.nadpisdetail")
         if h1:
             full_title = normalize_inline(h1.get_text(" ", strip=True))
             if full_title:
                 card.title = full_title
 
+        # Если на выдаче не было просмотров, пробуем достать из таблицы карточки
+        if card.views is None:
+            left_td = soup.select_one("td.listadvlevo")
+            if left_td:
+                td_txt = left_td.get_text(" ", strip=True)
+                vm = re.search(r"Vid[ěe]lo:\s*(\d[\d\s]*)", td_txt, re.IGNORECASE)
+                if vm:
+                    card.views = parse_views(vm.group(1))
+
         popis_el = soup.select_one(".popisdetail")
         description = self._clean_description(popis_el) or card.snippet
         photos = self._extract_photos(soup, card)
 
-        return ListingDetail(card=card, description=description, photos=photos)
+        return ListingDetail(
+            card=card,
+            description=description,
+            photos=photos,
+            trigger=candidate.trigger,
+            old_price=candidate.old_price,
+            new_price=candidate.new_price,
+        )
 
 
 # ---------------------------------------------------------------------------
-# Форматирование и отправка в Telegram
+# Форматирование сообщений (UTF-16 <= 940 ДО html.escape) и отправка в Telegram
 # ---------------------------------------------------------------------------
 
 
 def utf16_len(text: str) -> int:
-    """Длина строки в UTF-16 code units (именно так Telegram считает лимит 1024 символа)."""
     return len(text.encode("utf-16-le")) // 2
 
 
-def truncate_plain_text_utf16(text: str, max_utf16_units: int) -> str:
-    if max_utf16_units <= 0 or not text:
+def truncate_plain_utf16(text: str, budget_utf16: int) -> str:
+    if budget_utf16 <= 0 or not text:
         return ""
-    if utf16_len(text) <= max_utf16_units:
+    if utf16_len(text) <= budget_utf16:
         return text
 
     ellipsis = "..."
-    budget = max(1, max_utf16_units - utf16_len(ellipsis))
-
-    # Бинарный поиск максимального среза по символам Python, укладывающегося в UTF-16 бюджет
-    lo, hi = 0, min(len(text), budget)
+    limit = max(1, budget_utf16 - utf16_len(ellipsis))
+    lo, hi = 0, min(len(text), limit)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if utf16_len(text[:mid]) <= budget:
+        if utf16_len(text[:mid]) <= limit:
             lo = mid
         else:
             hi = mid - 1
 
     cut = text[:lo].rstrip()
-    # Аккуратно обрезаем по последнему пробелу/переносу, чтобы не рвать слово посередине
-    last_space = max(cut.rfind(" "), cut.rfind("\n"))
-    if last_space >= int(len(cut) * 0.75):
-        cut = cut[:last_space].rstrip(" ,;:-•*")
-
+    last_break = max(cut.rfind(" "), cut.rfind("\n"))
+    if last_break >= int(len(cut) * 0.72):
+        cut = cut[:last_break].rstrip(" ,;:-•*")
     return cut + ellipsis
 
 
-def build_telegram_caption(detail: ListingDetail) -> str:
+def should_disable_notification(tier: int, now_prague: Optional[dt.datetime] = None) -> bool:
+    if tier == 1:
+        return not WAKE_ON_TOP
+    if tier == 3 and SILENT_LOW_TIER:
+        return True
+    ref_dt = now_prague.astimezone(PRAGUE_TZ) if now_prague else dt.datetime.now(PRAGUE_TZ)
+    # Ночные часы 00:00–08:00 по Праге — тихо для Tier 2
+    return 0 <= ref_dt.hour < 8
+
+
+def build_listing_messages(detail: ListingDetail) -> tuple[str, str]:
     """
-    Формирует безопасную HTML-подпись до 1024 символов (UTF-16).
-    Обрезка описания выполняется ДО html.escape(), поэтому HTML-теги и сущности никогда не ломаются.
+    Возвращает (html_caption, plain_text_fallback).
+    Строгая обрезка по UTF-16 длине <= 940 выполняется ДО html.escape().
     """
     card = detail.card
-    title_plain = f"[{card.market.badge}] {card.title}"
-    meta_plain = f"💰 {card.price} | 📍 {card.city} | 📅 {card.date}"
-    tags_plain = "\n".join(detail.tags)
-    link_label = "Открыть объявление на Bazoš"
-    footer_plain = f"🔗 {link_label}"
+    market = card.market
+    res = detail.analysis
 
-    header_html_lines = [
-        f"<b>[{card.market.badge}] {html.escape(card.title)}</b>",
-        f"💰 <b>{html.escape(card.price)}</b> | 📍 {html.escape(card.city)} | 📅 {html.escape(card.date)}",
-    ]
-    for tag in detail.tags:
-        header_html_lines.append(html.escape(tag))
-    header_html = "\n".join(header_html_lines)
+    header_plain = f"{res.tier_label} [{market.badge}] {card.title}"
 
+    price_drop_plain: Optional[str] = None
+    if detail.trigger == "into_budget" and detail.old_price is not None:
+        old_s = format_amount_currency(detail.old_price, market)
+        new_s = format_amount_currency(detail.new_price, market) if detail.new_price is not None else card.price.raw
+        price_drop_plain = f"📉 ЦЕНА В БЮДЖЕТ (было {old_s} → стало {new_s})"
+    elif detail.trigger == "price_drop" and detail.old_price is not None and detail.new_price is not None:
+        old_s = format_amount_currency(detail.old_price, market)
+        new_s = format_amount_currency(detail.new_price, market)
+        price_drop_plain = f"📉 СНИЖЕНИЕ ЦЕНЫ (было {old_s} → стало {new_s})"
+
+    price_disp = format_price_with_conversion(card.price, market)
+    meta_parts = [f"💰 {price_disp}", f"📍 {card.city}", f"📅 {card.date.display}"]
+    if card.views is not None:
+        meta_parts.append(f"👀 {card.views}")
+    meta_plain = " | ".join(meta_parts)
+
+    link_text = "Открыть объявление на Bazoš"
+    link_plain = f"🔗 {link_text}"
+
+    tag_lines_plain: list[str] = []
+    if res.signals:
+        tag_lines_plain.append(f"🔥 Сигналы: {', '.join(res.signals)}")
+    if res.nuances:
+        clean_nuances = [n.removeprefix("⚠️ ").strip() for n in res.nuances]
+        tag_lines_plain.append(f"⚠️ Нюансы: {', '.join(clean_nuances)}")
+    if res.is_low_info:
+        tag_lines_plain.append("❓ мало инфы — проверь фото/звони")
+    if res.is_reseller:
+        tag_lines_plain.append("🏪 Похоже на перекупа / сборщика")
+
+    # Считаем точный бюджет UTF-16 видимого текста ДО html.escape()
+    fixed_lines = [header_plain]
+    if price_drop_plain:
+        fixed_lines.append(price_drop_plain)
+    fixed_lines.append(meta_plain)
+    fixed_lines.append(link_plain)
+    fixed_lines.extend(tag_lines_plain)
+    fixed_lines.append(link_plain)
+
+    # Учитываем переносы строк между секциями (\n\n перед описанием и \n\n перед нижней ссылкой)
+    fixed_utf16 = utf16_len("\n".join(fixed_lines)) + 6
+    desc_budget = max(0, CAPTION_UTF16_LIMIT - fixed_utf16)
+    trimmed_desc_plain = truncate_plain_utf16(detail.description, desc_budget)
+
+    # Теперь безопасно собираем HTML (html.escape ПОСЛЕ обрезки!)
     safe_url = html.escape(card.url, quote=True)
-    footer_html = f'🔗 <a href="{safe_url}">{html.escape(link_label)}</a>'
+    link_html = f'🔗 <a href="{safe_url}">{html.escape(link_text)}</a>'
 
-    fixed_plain_parts = [title_plain, meta_plain]
-    if tags_plain:
-        fixed_plain_parts.append(tags_plain)
-    fixed_plain = "\n".join(fixed_plain_parts) + "\n\n\n\n" + footer_plain
+    meta_html_parts = [
+        f"💰 <b>{html.escape(price_disp)}</b>",
+        f"📍 {html.escape(card.city)}",
+        f"📅 {html.escape(card.date.display)}",
+    ]
+    if card.views is not None:
+        meta_html_parts.append(f"👀 {card.views}")
 
-    available_for_desc = TELEGRAM_SAFE_UTF16_LIMIT - utf16_len(fixed_plain)
-    desc_trimmed = truncate_plain_text_utf16(detail.description, max(80, available_for_desc))
+    top_html_lines = [f"<b>{html.escape(header_plain)}</b>"]
+    if price_drop_plain:
+        top_html_lines.append(f"<b>{html.escape(price_drop_plain)}</b>")
+    top_html_lines.append(" | ".join(meta_html_parts))
+    top_html_lines.append(link_html)
+    for tl in tag_lines_plain:
+        top_html_lines.append(html.escape(tl))
 
-    if desc_trimmed:
-        return f"{header_html}\n\n{html.escape(desc_trimmed)}\n\n{footer_html}"
-    return f"{header_html}\n\n{footer_html}"
+    top_block_html = "\n".join(top_html_lines)
+    if trimmed_desc_plain:
+        html_caption = f"{top_block_html}\n\n{html.escape(trimmed_desc_plain)}\n\n{link_html}"
+    else:
+        html_caption = f"{top_block_html}\n\n{link_html}"
+
+    # Plain-text фолбэк (на случай если HTML отклонится на стороне Telegram)
+    plain_lines = [header_plain]
+    if price_drop_plain:
+        plain_lines.append(price_drop_plain)
+    plain_lines.append(meta_plain)
+    plain_lines.append(f"🔗 {card.url}")
+    plain_lines.extend(tag_lines_plain)
+    plain_top = "\n".join(plain_lines)
+    if trimmed_desc_plain:
+        plain_fallback = f"{plain_top}\n\n{trimmed_desc_plain}\n\n🔗 {card.url}"
+    else:
+        plain_fallback = f"{plain_top}\n\n🔗 {card.url}"
+
+    return html_caption, plain_fallback
 
 
 class TelegramSender:
@@ -794,9 +1684,9 @@ class TelegramSender:
     def is_configured(self) -> bool:
         return bool(self.bot_token and self.chat_id)
 
-    def _post(self, method: str, payload: dict) -> bool:
+    def _call_api(self, method: str, payload: dict[str, Any]) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/{method}"
-        for attempt in range(1, MAX_HTTP_RETRIES + 1):
+        for attempt in range(1, 4):
             try:
                 resp = self.session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
                 if resp.status_code == 429:
@@ -805,345 +1695,615 @@ class TelegramSender:
                         retry_after = int(resp.json().get("parameters", {}).get("retry_after", 5))
                     except Exception:
                         pass
-                    logger.warning("Telegram rate limit (429), ждём %d сек...", retry_after)
+                    logger.warning("Telegram 429 Too Many Requests — ждём %d сек...", retry_after)
                     time.sleep(retry_after + 1)
                     continue
 
                 if resp.ok:
-                    data = resp.json()
-                    if data.get("ok"):
+                    body = resp.json()
+                    if body.get("ok") is True:
                         return True
 
                 logger.warning(
-                    "Telegram %s вернул ошибку HTTP %d: %s",
+                    "Telegram %s ошибка HTTP %d: %s",
                     method,
                     resp.status_code,
                     resp.text[:300],
                 )
-                # При клиентской ошибке 400 (например, битый URL картинки на стороне Bazoš) сразу идём в фоллбэк
                 if 400 <= resp.status_code < 500:
                     return False
             except requests.RequestException as exc:
-                logger.warning("Сетевая ошибка Telegram %s (попытка %d/%d): %s", method, attempt, MAX_HTTP_RETRIES, exc)
+                logger.warning("Сетевая ошибка Telegram %s (попытка %d/3): %s", method, attempt, exc)
 
-            if attempt < MAX_HTTP_RETRIES:
-                time.sleep(2.0 * attempt)
+            if attempt < 3:
+                time.sleep(1.5 * attempt)
         return False
 
-    def send_listing(self, detail: ListingDetail) -> bool:
-        caption = build_telegram_caption(detail)
+    def send_listing(self, detail: ListingDetail, now_prague: Optional[dt.datetime] = None) -> bool:
+        html_caption, plain_text = build_listing_messages(detail)
         photos = detail.photos[:MAX_PHOTOS_PER_AD]
+        silent = should_disable_notification(detail.analysis.tier, now_prague=now_prague)
 
         if self.dry_run:
-            method_preview = (
-                "sendMediaGroup" if len(photos) >= 2 else ("sendPhoto" if len(photos) == 1 else "sendMessage")
-            )
+            visible_len = utf16_len(BeautifulSoup(html_caption, "html.parser").get_text())
+            method = "sendMediaGroup" if len(photos) >= 2 else ("sendPhoto" if len(photos) == 1 else "sendMessage")
             logger.info(
-                "[DRY-RUN] %s | %s | фото=%d | длина_подписи=%d UTF-16",
+                "[DRY-RUN] %s | Tier=%d (%s) | silent=%s | %s | фото=%d | UTF-16=%d",
                 detail.card.unique_key,
-                method_preview,
+                detail.analysis.tier,
+                detail.analysis.tier_label,
+                silent,
+                method,
                 len(photos),
-                utf16_len(BeautifulSoup(caption, "html.parser").get_text()),
+                visible_len,
             )
-            print("-" * 72)
-            print(f"METHOD: {method_preview}")
+            print("-" * 76)
+            print(f"KEY: {detail.card.unique_key} | METHOD: {method} | SILENT: {silent} | UTF-16: {visible_len}")
             print(f"PHOTOS ({len(photos)}): {photos}")
-            print("CAPTION HTML:")
-            print(caption)
-            print("-" * 72)
+            print(html_caption)
+            print("-" * 76)
             return True
 
-        # 1) Если 2–3 фото — отправляем альбомом через sendMediaGroup
+        if not self.is_configured:
+            logger.error("BOT_TOKEN или CHAT_ID не заданы — отправка невозможна.")
+            return False
+
+        # 1) sendMediaGroup (2–3 фото)
         if len(photos) >= 2:
             media = []
-            for idx, photo_url in enumerate(photos):
-                item: dict[str, str] = {"type": "photo", "media": photo_url}
+            for idx, p_url in enumerate(photos):
+                item: dict[str, Any] = {"type": "photo", "media": p_url}
                 if idx == 0:
-                    item["caption"] = caption
+                    item["caption"] = html_caption
                     item["parse_mode"] = "HTML"
                 media.append(item)
-            if self._post("sendMediaGroup", {"chat_id": self.chat_id, "media": media}):
+            if self._call_api(
+                "sendMediaGroup",
+                {"chat_id": self.chat_id, "media": media, "disable_notification": silent},
+            ):
                 return True
-            logger.info("Фоллбэк с sendMediaGroup на sendPhoto для %s...", detail.card.unique_key)
+            logger.info("Фолбэк sendMediaGroup -> sendPhoto для %s", detail.card.unique_key)
 
-        # 2) Если 1 фото (или не прошёл альбом из-за битого 2/3-го фото) — sendPhoto с главным фото
+        # 2) sendPhoto (1 фото)
         if len(photos) >= 1:
-            if self._post(
+            if self._call_api(
                 "sendPhoto",
                 {
                     "chat_id": self.chat_id,
                     "photo": photos[0],
-                    "caption": caption,
+                    "caption": html_caption,
                     "parse_mode": "HTML",
+                    "disable_notification": silent,
                 },
             ):
                 return True
-            logger.info("Фоллбэк с sendPhoto на sendMessage для %s...", detail.card.unique_key)
+            logger.info("Фолбэк sendPhoto -> sendMessage(HTML) для %s", detail.card.unique_key)
 
-        # 3) Если фото нет или отправка фото не удалась — надёжный фоллбэк на sendMessage
-        return self._post(
+        # 3) sendMessage (HTML)
+        if self._call_api(
             "sendMessage",
             {
                 "chat_id": self.chat_id,
-                "text": caption,
+                "text": html_caption,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": False,
+                "disable_notification": silent,
+            },
+        ):
+            return True
+
+        # 4) Железобетонный фолбэк: sendMessage (plain text без parse_mode)
+        logger.info("Фолбэк sendMessage(HTML) -> sendMessage(plain) для %s", detail.card.unique_key)
+        return self._call_api(
+            "sendMessage",
+            {
+                "chat_id": self.chat_id,
+                "text": plain_text,
+                "disable_web_page_preview": False,
+                "disable_notification": silent,
             },
         )
 
-
-# ---------------------------------------------------------------------------
-# Режимы работы: --init, --test, --once, --loop
-# ---------------------------------------------------------------------------
-
-
-def run_init(scraper: BazosScraper, store: SeenStore) -> int:
-    """Тихий первый прогон: записывает все текущие ID в seen.json без отправки в Telegram."""
-    before_count = len(store)
-    total_found = 0
-    newly_added = 0
-
-    for market in MARKETS:
-        cards = scraper.fetch_market_feed(market)
-        total_found += len(cards)
-        market_added = 0
-        for card in cards:
-            if store.add(card, save=False):
-                newly_added += 1
-                market_added += 1
-        logger.info(
-            "[%s] Инициализация: найдено в ленте=%d, новых добавлено=%d",
-            market.code.upper(),
-            len(cards),
-            market_added,
+    def send_health_alert(self, market_code: str, streak: int, reason: str) -> bool:
+        msg = (
+            f"⚠️ [Bazoš Monitor Health] Площадка {market_code} недоступна или блокирует парсер "
+            f"{streak} прохода подряд ({reason}). Сессия пересоздана, мониторинг продолжается."
+        )
+        if self.dry_run:
+            logger.warning("[DRY-RUN HEALTH ALERT] %s", msg)
+            return True
+        if not self.is_configured:
+            return False
+        return self._call_api(
+            "sendMessage",
+            {"chat_id": self.chat_id, "text": msg, "disable_notification": False},
         )
 
-    store.save()
+
+# ---------------------------------------------------------------------------
+# Основной цикл обработки площадок
+# ---------------------------------------------------------------------------
+
+
+def maybe_trigger_health_alert(
+    market: MarketConfig,
+    reason: str,
+    meta: MetaStore,
+    sender: TelegramSender,
+    *,
+    dry_run: bool = False,
+) -> int:
+    streak = meta.get_fail_streak(market.code) + 1
+    meta.set_fail_streak(market.code, streak, save=not dry_run)
+
+    now_ts = int(time.time())
+    if streak >= HEALTH_ALERT_FAIL_STREAK and (now_ts - meta.last_health_alert_ts) >= HEALTH_ALERT_COOLDOWN_SEC:
+        if sender.send_health_alert(market.code, streak, reason):
+            meta.set_last_health_alert_ts(now_ts, save=not dry_run)
+            logger.warning("[%s] Отправлен health-алерт в Telegram (streak=%d).", market.code, streak)
+    return streak
+
+
+def sleep_interruptible(seconds: float, deadline_mono: Optional[float] = None) -> None:
+    end = time.monotonic() + max(0.0, seconds)
+    if deadline_mono is not None:
+        end = min(end, deadline_mono)
+    while not _STOP_REQUESTED:
+        rem = end - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(1.0, rem))
+
+
+def run_single_pass(
+    scraper: BazosScraper,
+    store: SeenStore,
+    meta: MetaStore,
+    sender: TelegramSender,
+    *,
+    deadline_mono: Optional[float] = None,
+) -> dict[str, int]:
+    stats = {
+        "scanned": 0,
+        "candidates": 0,
+        "dropped_title": 0,
+        "dropped_detail": 0,
+        "tracked_high": 0,
+        "sent": 0,
+        "errors": 0,
+    }
+
+    now_prague = dt.datetime.now(PRAGUE_TZ)
+    store_dirty = False
+
+    for market in MARKETS:
+        if _STOP_REQUESTED:
+            break
+        if deadline_mono is not None and (deadline_mono - time.monotonic()) < 8.0:
+            logger.info("До конца окна осталось < 8 сек — завершаем проход перед %s.", market.code)
+            break
+
+        try:
+            cards, _ = scraper.fetch_market_pages(market, now_prague=now_prague)
+            if meta.get_fail_streak(market.code) > 0:
+                meta.set_fail_streak(market.code, 0, save=not sender.dry_run)
+        except SoftBlockError as exc:
+            stats["errors"] += 1
+            streak = maybe_trigger_health_alert(market, str(exc), meta, sender, dry_run=sender.dry_run)
+            backoff_sec = BACKOFF_STEPS_SEC[min(streak - 1, len(BACKOFF_STEPS_SEC) - 1)]
+            logger.warning(
+                "[%s] Блокировка/сбой #%d (%s). Пересоздаём Session и делаем бэкофф %d сек...",
+                market.code,
+                streak,
+                exc,
+                backoff_sec,
+            )
+            scraper.reset_session()
+            sleep_interruptible(backoff_sec, deadline_mono=deadline_mono)
+            continue
+
+        stats["scanned"] += len(cards)
+        now_ts = int(time.time())
+        candidates_to_open: list[ListingCandidate] = []
+
+        # Оцениваем карточки ленты (идем от старых к свежим, чтобы самые новые приходили последними)
+        for card in reversed(cards):
+            existing = store.get(market.code, card.ad_id)
+            candidate, reason_code = evaluate_card_for_processing(card, existing)
+
+            if candidate is None:
+                if not sender.dry_run:
+                    if existing is None:
+                        if reason_code == "above_max_tracked":
+                            stats["tracked_high"] += 1
+                        store.upsert(
+                            market.code,
+                            card.ad_id,
+                            last_price=card.price.amount,
+                            sent=False,
+                            sent_price=None,
+                            fail_count=0,
+                            now_ts=now_ts,
+                            save=False,
+                        )
+                        store_dirty = True
+                    else:
+                        # Обновляем last_seen (и last_price, если лот ещё не отправлен или изменился)
+                        should_upd_price = (not existing.get("sent")) and (card.price.amount is not None)
+                        store.touch(
+                            market.code,
+                            card.ad_id,
+                            last_price=card.price.amount,
+                            update_price=should_upd_price,
+                            now_ts=now_ts,
+                        )
+                        store_dirty = True
+                continue
+
+            # Первичный быстрый фильтр по заголовку ДО HTTP-запроса к карточке
+            keep_title, title_drop_reason, _, _ = check_title_pre_detail(card.title)
+            if not keep_title:
+                stats["dropped_title"] += 1
+                logger.info("[%s] Отсев по заголовку (%s): %s", market.code, title_drop_reason, card.title)
+                if not sender.dry_run:
+                    store.upsert(
+                        market.code,
+                        card.ad_id,
+                        last_price=None,
+                        sent=False,
+                        sent_price=None,
+                        fail_count=0,
+                        now_ts=now_ts,
+                        save=False,
+                    )
+                    store_dirty = True
+                continue
+
+            candidates_to_open.append(candidate)
+
+        stats["candidates"] += len(candidates_to_open)
+
+        for cand in candidates_to_open:
+            if _STOP_REQUESTED:
+                break
+            if deadline_mono is not None and (deadline_mono - time.monotonic()) < 5.0:
+                logger.info("Окно времени истекает — откладываем оставшиеся карточки на следующий запуск.")
+                break
+
+            try:
+                detail = scraper.fetch_detail(cand)
+            except SoftBlockError as exc:
+                stats["errors"] += 1
+                logger.warning("[%s] Сбой загрузки карточки %s (%s) — повторим позже.", market.code, cand.card.url, exc)
+                scraper.reset_session()
+                break
+
+            if detail is None:
+                # 404 — объявление удалено продавцом
+                if not sender.dry_run:
+                    store.upsert(
+                        market.code,
+                        cand.card.ad_id,
+                        last_price=cand.card.price.amount,
+                        sent=False,
+                        sent_price=None,
+                        fail_count=MAX_SEND_FAIL_RETRIES,
+                        now_ts=int(time.time()),
+                        save=False,
+                    )
+                    store_dirty = True
+                continue
+
+            analysis = analyze_listing(detail.card, detail.description, trigger=detail.trigger)
+            detail.analysis = analysis
+
+            if not analysis.keep:
+                stats["dropped_detail"] += 1
+                logger.info("[%s] Отсев (%s): %s", market.code, analysis.drop_reason, detail.card.title)
+                if not sender.dry_run:
+                    store.upsert(
+                        market.code,
+                        detail.card.ad_id,
+                        last_price=None,
+                        sent=False,
+                        sent_price=None,
+                        fail_count=0,
+                        now_ts=int(time.time()),
+                        save=False,
+                    )
+                    store_dirty = True
+                continue
+
+            if sender.send_listing(detail, now_prague=dt.datetime.now(PRAGUE_TZ)):
+                stats["sent"] += 1
+                logger.info(
+                    "[%s] Отправлено (%s | %s): %s — %s",
+                    market.code,
+                    detail.analysis.tier_label,
+                    detail.trigger,
+                    detail.card.title,
+                    detail.card.price.raw,
+                )
+                if not sender.dry_run:
+                    # Сразу атомарно сохраняем seen_ids.json после каждого успешного ответа ok: true
+                    store.upsert(
+                        market.code,
+                        detail.card.ad_id,
+                        last_price=detail.card.price.amount,
+                        sent=True,
+                        sent_price=detail.card.price.amount,
+                        fail_count=0,
+                        now_ts=int(time.time()),
+                        save=True,
+                    )
+                    store_dirty = False
+                    time.sleep(random.uniform(0.6, 1.2))
+            else:
+                prev = store.get(market.code, detail.card.ad_id)
+                prev_fails = int(prev.get("fail_count", 0) or 0) if prev else 0
+                was_already_sent = bool(prev.get("sent", False)) if prev else False
+                new_fails = prev_fails + 1
+                logger.error(
+                    "[%s] Ошибка отправки %s в Telegram (fail_count=%d/%d).",
+                    market.code,
+                    detail.card.unique_key,
+                    new_fails,
+                    MAX_SEND_FAIL_RETRIES,
+                )
+                if not sender.dry_run:
+                    store.upsert(
+                        market.code,
+                        detail.card.ad_id,
+                        last_price=prev.get("last_price") if (prev and was_already_sent) else detail.card.price.amount,
+                        sent=was_already_sent,
+                        sent_price=prev.get("sent_price") if prev else None,
+                        fail_count=new_fails,
+                        now_ts=int(time.time()),
+                        save=True,
+                    )
+                    store_dirty = False
+
+    if store_dirty and not sender.dry_run:
+        store.save()
+
     logger.info(
-        "Готово (--init)! Проверено объявлений: %d | Добавлено новых ID: %d | Всего в seen.json: %d (было %d).",
-        total_found,
-        newly_added,
+        "Круг завершён: просмотрено=%d | кандидатов=%d | отсев_загол=%d | отсев_дет=%d | сверх_бюджета=%d | отправлено=%d | база=%d",
+        stats["scanned"],
+        stats["candidates"],
+        stats["dropped_title"],
+        stats["dropped_detail"],
+        stats["tracked_high"],
+        stats["sent"],
         len(store),
-        before_count,
     )
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Дополнительные CLI-режимы: --init, --dry-run витрина, --minutes, --loop
+# ---------------------------------------------------------------------------
+
+
+def run_init_mode(scraper: BazosScraper, store: SeenStore) -> int:
+    """Тихий снимок текущих объявлений (в бюджете -> sent=True, выше потолка -> sent=False для отслеживания скидок)."""
+    now_prague = dt.datetime.now(PRAGUE_TZ)
+    now_ts = int(time.time())
+    added = 0
+
+    for market in MARKETS:
+        cards, _ = scraper.fetch_market_pages(market, force_three_pages=True, now_prague=now_prague)
+        for card in cards:
+            if store.get(market.code, card.ad_id) is not None:
+                continue
+            is_above = (not card.price.is_negotiable) and (card.price.amount is not None) and (card.price.amount > market.max_price)
+            store.upsert(
+                market.code,
+                card.ad_id,
+                last_price=card.price.amount,
+                sent=not is_above,
+                sent_price=card.price.amount if not is_above else None,
+                fail_count=0,
+                now_ts=now_ts,
+                save=False,
+            )
+            added += 1
+
+    store.save()
+    logger.info("Инициализация (--init) завершена: добавлено %d записей, всего в seen_ids.json: %d.", added, len(store))
     return 0
 
 
-def run_test(scraper: BazosScraper, sender: TelegramSender) -> int:
-    """Берёт по 1 свежему подходящему объявлению с CZ и SK и отправляет в Telegram БЕЗ записи в seen.json."""
-    if not sender.dry_run and not sender.is_configured:
-        logger.error("Не заданы BOT_TOKEN и/или CHAT_ID! Заполните .env (см. .env.example) или используйте --dry-run.")
-        return 1
-
-    sent_count = 0
-    for market in MARKETS:
-        cards = scraper.fetch_market_feed(market)
-        # Сначала пробуем свежие обычные объявления от частников (не TOP), затем TOP как резерв
-        ordered_cards = [c for c in cards if not c.is_top] + [c for c in cards if c.is_top]
-
-        picked_detail: Optional[ListingDetail] = None
-        for card in ordered_cards:
-            title_reason = check_title_trash(card.title)
-            if title_reason:
-                continue
-
-            detail = scraper.fetch_listing_detail(card)
-            if not detail:
-                continue
-
-            full_reason = check_full_trash(detail.card.title, detail.description)
-            if full_reason:
-                logger.info("[%s] Пропуск в --test (%s): %s", market.code.upper(), full_reason, detail.card.title)
-                continue
-
-            detail.tags = extract_smart_tags(detail.card.title, detail.description)
-            picked_detail = detail
-            break
-
-        if not picked_detail:
-            logger.warning("[%s] Не удалось найти подходящее объявление для теста.", market.code.upper())
-            continue
-
-        logger.info(
-            "[%s] Отправка тестового объявления (без записи в seen.json): %s (%s)",
-            market.code.upper(),
-            picked_detail.card.title,
-            picked_detail.card.url,
-        )
-        if sender.send_listing(picked_detail):
-            sent_count += 1
-        else:
-            logger.error("[%s] Ошибка отправки тестового объявления в Telegram.", market.code.upper())
-
-    logger.info("Тест (--test) завершён: успешно отправлено %d объявлений. Файл seen.json не изменялся.", sent_count)
-    return 0 if sent_count > 0 else 1
-
-
-def run_cycle(scraper: BazosScraper, store: SeenStore, sender: TelegramSender) -> None:
-    """Один рабочий цикл мониторинга по CZ и SK."""
-    if not sender.dry_run and not sender.is_configured:
-        raise RuntimeError("Не заданы BOT_TOKEN и/или CHAT_ID в окружении или .env файле.")
-
-    total_scanned = 0
-    skipped_seen = 0
-    filtered_title = 0
-    filtered_detail = 0
-    sent_ok = 0
+def run_live_showcase(scraper: BazosScraper, sender: TelegramSender, per_market: int = 3) -> int:
+    """
+    Живая проверка страниц 1–3 на CZ и SK с выводом/отправкой по `per_market` реальных карточек
+    БЕЗ изменения seen_ids.json.
+    """
+    now_prague = dt.datetime.now(PRAGUE_TZ)
+    total_shown = 0
 
     for market in MARKETS:
-        cards = scraper.fetch_market_feed(market)
-        total_scanned += len(cards)
+        cards, page_stats = scraper.fetch_market_pages(market, force_three_pages=True, now_prague=now_prague)
+        for st in page_stats:
+            logger.info(
+                "[%s] Стр.%d: URL=%s | карточек=%d | новых_ID=%d | TOP=%d | свежих_не_TOP=%d",
+                market.code,
+                st["page"],
+                st["url"],
+                st["total"],
+                st["new_unique"],
+                st["top"],
+                st["fresh_non_top"],
+            )
 
-        # Собираем только новые карточки; идём от более старых к самым свежим, чтобы новейшие были внизу чата
-        unseen_cards = [c for c in cards if not store.is_seen(c)]
-        skipped_seen += len(cards) - len(unseen_cards)
+        # Предпочитаем свежие не-TOP карточки в бюджете/договорные для наглядной демонстрации
+        ordered = [c for c in cards if not c.is_top] + [c for c in cards if c.is_top]
+        shown_for_market = 0
 
-        for card in reversed(unseen_cards):
-            title_reason = check_title_trash(card.title)
-            if title_reason:
-                filtered_title += 1
-                logger.info("[%s] Отсеяно по заголовку [%s]: %s", market.code.upper(), title_reason, card.title)
-                if not sender.dry_run:
-                    store.add(card, save=True)
+        for card in ordered:
+            if shown_for_market >= per_market:
+                break
+            if not card.price.is_negotiable and card.price.amount is not None:
+                if not (market.min_price <= card.price.amount <= market.max_price):
+                    continue
+            if card.date.age_days is not None and card.date.age_days > NEW_AD_MAX_AGE_DAYS:
                 continue
 
-            detail = scraper.fetch_listing_detail(card)
-            if not detail:
-                logger.warning("[%s] Не удалось загрузить карточку %s, повторим в следующем цикле.", market.code.upper(), card.url)
+            keep_t, _, _, _ = check_title_pre_detail(card.title)
+            if not keep_t:
                 continue
 
-            # Повторно проверяем полный заголовок со страницы карточки + полный текст
-            recheck_title = check_title_trash(detail.card.title)
-            full_reason = recheck_title or check_full_trash(detail.card.title, detail.description)
-            if full_reason:
-                filtered_detail += 1
-                logger.info("[%s] Отсеяно фильтром [%s]: %s", market.code.upper(), full_reason, detail.card.title)
-                if not sender.dry_run:
-                    store.add(detail.card, save=True)
+            detail = scraper.fetch_detail(ListingCandidate(card=card, trigger="new", new_price=card.price.amount))
+            if detail is None:
                 continue
 
-            detail.tags = extract_smart_tags(detail.card.title, detail.description)
-            if sender.send_listing(detail):
-                sent_ok += 1
-                logger.info(
-                    "[%s] Отправлено в Telegram: %s | %s | фото=%d",
-                    market.code.upper(),
-                    detail.card.title,
-                    detail.card.price,
-                    len(detail.photos),
-                )
-                if not sender.dry_run:
-                    store.add(detail.card, save=True)
-                    time.sleep(random.uniform(0.8, 1.5))  # Мягкая пауза между сообщениями в Telegram
-            else:
-                logger.error(
-                    "[%s] Не удалось отправить %s в Telegram — ID НЕ записан в seen.json (будет повтор).",
-                    market.code.upper(),
-                    detail.card.unique_key,
-                )
+            detail.analysis = analyze_listing(detail.card, detail.description, trigger="new")
+            if not detail.analysis.keep:
+                continue
 
-    logger.info(
-        "Итог прохода: в ленте=%d | уже в seen=%d | отсев(заголовок)=%d | отсев(текст)=%d | отправлено=%d | seen.json=%d",
-        total_scanned,
-        skipped_seen,
-        filtered_title,
-        filtered_detail,
-        sent_ok,
-        len(store),
-    )
+            if sender.send_listing(detail, now_prague=now_prague):
+                shown_for_market += 1
+                total_shown += 1
 
+        logger.info("[%s] Показано примеров подходящих ПК: %d/%d", market.code, shown_for_market, per_market)
 
-# ---------------------------------------------------------------------------
-# CLI точка входа
-# ---------------------------------------------------------------------------
+    return 0 if total_shown > 0 else 1
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Мониторинг свежих игровых ПК на Bazoš.cz (Прага) и Bazoš.sk (Братислава) с отправкой в Telegram."
+        description="Recall-First турбо-мониторинг игровых ПК на Bazoš (CZ/SK) с отправкой в Telegram."
     )
-    mode_group = parser.add_mutually_exclusive_group(required=True)
-    mode_group.add_argument(
-        "--init",
-        action="store_true",
-        help="Тихий первый прогон: собрать все текущие объявления в seen.json без отправки в Telegram.",
+    mode = parser.add_mutually_exclusive_group(required=False)
+    mode.add_argument(
+        "--minutes",
+        type=float,
+        default=None,
+        help="Работать в турбо-цикле указанное число минут (например, --minutes 13 для GitHub Actions).",
     )
-    mode_group.add_argument(
-        "--test",
-        action="store_true",
-        help="Отправить 2 реальных свежих объявления (по 1 с CZ и SK) в Telegram без записи в seen.json.",
-    )
-    mode_group.add_argument(
+    mode.add_argument(
         "--once",
         action="store_true",
-        help="Один полный проход по CZ и SK и выход (оптимально для GitHub Actions / cron).",
+        help="Выполнить ровно один проход по CZ и SK и завершиться.",
     )
-    mode_group.add_argument(
+    mode.add_argument(
         "--loop",
         action="store_true",
-        help="Бесконечный локальный цикл с паузой 5–8 минут (300–480 сек).",
+        help="Бесконечный турбо-цикл (~48–65 сек между проходами).",
+    )
+    mode.add_argument(
+        "--init",
+        action="store_true",
+        help="Тихая инициализация seen_ids.json текущими объявлениями без отправки в Telegram.",
+    )
+    mode.add_argument(
+        "--test",
+        action="store_true",
+        help="Проверить живую выдачу (стр. 1–3) и отправить/показать примеры карточек без записи в базу.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Сухой прогон без реальных запросов к Telegram API и без изменения seen.json.",
+        help="Сухой прогон на живом Bazoš без отправки в Telegram и без модификации seen_ids.json.",
+    )
+    parser.add_argument(
+        "--showcase-count",
+        type=int,
+        default=3,
+        help="Количество примеров карточек с каждой площадки в режиме --test / --dry-run витрины (по умолчанию 3).",
     )
     parser.add_argument(
         "--seen-file",
         type=Path,
-        default=DEFAULT_SEEN_PATH,
-        help=f"Путь к файлу seen.json (по умолчанию: {DEFAULT_SEEN_PATH.name}).",
+        default=DEFAULT_SEEN_IDS_PATH,
+        help=f"Путь к файлу базы (по умолчанию {DEFAULT_SEEN_IDS_PATH.name}).",
+    )
+    parser.add_argument(
+        "--meta-file",
+        type=Path,
+        default=DEFAULT_META_PATH,
+        help=f"Путь к файлу метаданных (по умолчанию {DEFAULT_META_PATH.name}).",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     setup_logging()
-    load_dotenv(BASE_DIR / ".env")
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
+    load_local_env(BASE_DIR / ".env")
     args = parse_args(argv)
 
     bot_token = os.getenv("BOT_TOKEN", "")
     chat_id = os.getenv("CHAT_ID", "")
 
     scraper = BazosScraper()
-    store = SeenStore(path=args.seen_file)
     sender = TelegramSender(bot_token=bot_token, chat_id=chat_id, dry_run=args.dry_run)
 
+    # Если вызван просто --dry-run (без --once/--minutes/--loop/--init) или --test — запускаем живую проверку стр. 1-3 + витрину
+    if args.test or (args.dry_run and not args.once and args.minutes is None and not args.loop and not args.init):
+        return run_live_showcase(scraper, sender, per_market=max(1, args.showcase_count))
+
+    meta = MetaStore(path=args.meta_file)
+    store = SeenStore(
+        path=args.seen_file,
+        legacy_path=LEGACY_SEEN_PATH if args.seen_file == DEFAULT_SEEN_IDS_PATH else None,
+        meta=meta,
+        persist_migration=not args.dry_run,
+    )
+
     if args.init:
-        return run_init(scraper, store)
+        return run_init_mode(scraper, store)
 
-    if args.test:
-        return run_test(scraper, sender)
+    if not sender.dry_run and not sender.is_configured:
+        logger.error("Не заданы BOT_TOKEN и/или CHAT_ID! Проверьте GitHub Secrets или .env файл.")
+        return 1
 
-    if args.once:
+    # Режим --once (по умолчанию, если ничего не указано)
+    if args.once or (args.minutes is None and not args.loop):
+        run_single_pass(scraper, store, meta, sender)
+        return 0
+
+    # Режим --minutes N (основной для GitHub Actions) или --loop
+    deadline_mono: Optional[float] = None
+    if args.minutes is not None:
+        deadline_mono = time.monotonic() + max(0.5, args.minutes) * 60.0
+        logger.info("Запущен турбо-мониторинг на %.1f мин (интервал ~48–65 сек). База=%d ID.", args.minutes, len(store))
+    else:
+        logger.info("Запущен бесконечный турбо-мониторинг (--loop, интервал ~48–65 сек). База=%d ID.", len(store))
+
+    cycle_no = 0
+    while not _STOP_REQUESTED:
+        if deadline_mono is not None and (deadline_mono - time.monotonic()) < 12.0:
+            logger.info("Время окна истекло — завершаем турбо-цикл.")
+            break
+
+        cycle_no += 1
+        logger.info("--- Турбо-круг #%d ---", cycle_no)
         try:
-            run_cycle(scraper, store, sender)
-            return 0
+            run_single_pass(scraper, store, meta, sender, deadline_mono=deadline_mono)
         except Exception as exc:
-            logger.error("Критическая ошибка в режиме --once: %s", exc)
-            return 1
+            logger.exception("Непредвиденная ошибка в круге #%d (продолжаем работу): %s", cycle_no, exc)
 
-    if args.loop:
-        if not sender.dry_run and not sender.is_configured:
-            logger.error("Не заданы BOT_TOKEN и/или CHAT_ID! Заполните .env перед запуском --loop.")
-            return 1
+        if _STOP_REQUESTED:
+            break
 
-        logger.info("Запущен бесконечный мониторинг (--loop). Пауза между циклами: 5–8 минут. Нажмите Ctrl+C для выхода.")
-        try:
-            while True:
-                try:
-                    run_cycle(scraper, store, sender)
-                except Exception as exc:
-                    logger.exception("Ошибка во время цикла мониторинга (продолжаем работу): %s", exc)
+        sleep_sec = TURBO_BASE_SLEEP_SEC + random.uniform(*TURBO_JITTER_RANGE)
+        if deadline_mono is not None:
+            remaining = deadline_mono - time.monotonic()
+            # Если после сна не останется хотя бы 15 сек на новый круг — выходим заранее, чтобы спокойно закоммитить базу
+            if remaining < sleep_sec + 15.0:
+                logger.info(
+                    "Осталось %.1f сек (меньше паузы %.1f сек + запаса на круг) — плавный выход для коммита состояния.",
+                    remaining,
+                    sleep_sec,
+                )
+                break
 
-                sleep_sec = random.randint(*LOOP_INTERVAL_RANGE)
-                mins, secs = divmod(sleep_sec, 60)
-                logger.info("Следующая проверка через %d мин %02d сек (%d сек)...", mins, secs, sleep_sec)
-                time.sleep(sleep_sec)
-        except KeyboardInterrupt:
-            logger.info("Мониторинг остановлен пользователем (Ctrl+C).")
-            return 0
+        logger.info("Пауза %.1f сек до следующего круга...", sleep_sec)
+        sleep_interruptible(sleep_sec, deadline_mono=deadline_mono)
 
+    logger.info("Мониторинг штатно завершён (кругов выполнено: %d, записей в seen_ids.json: %d).", cycle_no, len(store))
     return 0
 
 

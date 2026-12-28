@@ -3,14 +3,15 @@
 .env.*
 !.env.example
 
-# Python кэш и виртуальные окружения
+# Python кэш, тесты и виртуальные окружения
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 .venv/
 venv/
 ENV/
 
-# Временные и системные файлы
+# Временные файлы атомарной записи и системные файлы
 *.tmp
 .DS_Store
