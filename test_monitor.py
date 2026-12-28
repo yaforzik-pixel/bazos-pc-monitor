@@ -30,7 +30,7 @@ def make_card(
         ad_id=ad_id,
         title=title,
         url=f"{market.base_url}/inzerat/{ad_id}/test.php",
-        price=monitor.parse_price(raw_price),
+        price=monitor.parse_price(raw_price, market_code),
         city="Praha 4" if market_code == "CZ" else "Bratislava",
         date=monitor.parse_listing_date(raw_date, now_prague=ref),
         views=views,
@@ -76,7 +76,7 @@ class RecallFirstMonitorTests(unittest.TestCase):
         self.assertIn("RTX 3070", res.signals)
 
     def test_upgrade_clause_podporuje_5800x3d_does_not_false_trigger_signal(self) -> None:
-        card = make_card("Herný PC Ryzen 5 5600 + RTX 3060 12GB", "650 €", market_code="SK", now_prague=self.ref_now)
+        card = make_card("Herný PC Ryzen 5 5600 + RTX 3060 Ti 8GB", "650 €", market_code="SK", now_prague=self.ref_now)
         desc = "Základná doska MSI B550-A PRO (doska podporuje aj 5800X3D a 5700X3D). RAM 16GB DDR4."
         res = monitor.analyze_listing(card, desc)
         self.assertTrue(res.keep)
@@ -86,17 +86,15 @@ class RecallFirstMonitorTests(unittest.TestCase):
         self.assertIn("16GB RAM", res.nuances)
 
     def test_rx7600_gpu_vs_ryzen_5_7600_cpu_separation(self) -> None:
-        # 1) RX 7600 — начальная видеокарта (Tier 3), НЕ должна давать сигнал Ryzen 5 7600
+        # 1) RX 7600 — слабая видеокарта, теперь жёсткий DROP (и не путается с Ryzen 5 7600)
         gpu_card = make_card("Herní PC i5-12400F, Radeon RX 7600 8GB", "15 500 Kč", now_prague=self.ref_now)
         gpu_res = monitor.analyze_listing(gpu_card, "Procesor i5 12400F, grafika AMD RX 7600, 16GB DDR4.")
-        self.assertTrue(gpu_res.keep)
-        self.assertNotIn("Ryzen 5 7600", gpu_res.signals)
-        self.assertEqual(gpu_res.tier, 3)
+        self.assertFalse(gpu_res.keep)
 
-        # 2) Ryzen 5 7600 — процессор AM5 (Tier 1 + сигнал Ryzen 5 7600)
-        cpu_card = make_card("Herní PC Ryzen 5 7600, RTX 3060 12GB", "17 900 Kč", now_prague=self.ref_now)
+        # 2) Ryzen 5 7600 — процессор AM5 (Tier 1 + сигнал Ryzen 5 7600), RX 7600 не мерещится
+        cpu_card = make_card("Herní PC Ryzen 5 7600, RTX 4070 12GB", "24 900 Kč", now_prague=self.ref_now)
         cpu_res = monitor.analyze_listing(cpu_card, "Procesor AMD Ryzen 5 7600, deska B650, 32GB RAM.")
-        self.assertTrue(cpu_res.keep)
+        self.assertTrue(cpu_res.keep, cpu_res.drop_reason)
         self.assertIn("Ryzen 5 7600", cpu_res.signals)
         self.assertEqual(cpu_res.tier, 1)
 
@@ -126,7 +124,7 @@ class RecallFirstMonitorTests(unittest.TestCase):
         self.assertFalse(p3.is_negotiable)
         self.assertEqual(p3.amount, 800)
 
-        for neg in ("1 Kč", "1 €", "100 Kč", "1234 Kč", "Dohodou", "V textu", "Nabídněte", "Ponúknite", ""):
+        for neg in ("1 Kč", "50 Kč", "1 €", "5 €", "1234 Kč", "123 €", "Dohodou", "V textu", "Nabídněte", "Ponúknite", ""):
             pn = monitor.parse_price(neg)
             self.assertTrue(pn.is_negotiable, f"Expected negotiable for {neg!r}")
             self.assertIsNone(pn.amount)
@@ -142,7 +140,7 @@ class RecallFirstMonitorTests(unittest.TestCase):
         self.assertFalse(monitor.analyze_listing(c_ram, "Plně funkční paměti").keep)
 
     def test_freshness_and_price_drop_on_day_4(self) -> None:
-        # 1) Новое объявление старше 2 дней (например 24.12 при сегодня 28.12 -> 4 дня) отсекается
+        # 1) Новое объявление старше 1 дня (например 24.12 при сегодня 28.12 -> 4 дня) отсекается
         old_new = make_card("Herní PC RTX 3070", "20 000 Kč", "- [24.12. 2026]", now_prague=self.ref_now)
         self.assertEqual(old_new.date.age_days, 4)
         cand_old, reason_old = monitor.evaluate_card_for_processing(old_new, None)
@@ -273,9 +271,6 @@ class RecallFirstMonitorTests(unittest.TestCase):
         self.assertTrue(monitor.should_disable_notification(3, now_prague=day))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class DurabilityAndSignalsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.ref_now = dt.datetime(2026, 12, 28, 14, 0, tzinfo=monitor.PRAGUE_TZ)
@@ -330,3 +325,126 @@ class DurabilityAndSignalsTests(unittest.TestCase):
             # 5-й сбой сразу следом — подавлен 3-часовым кулдауном
             monitor.maybe_trigger_health_alert(cz, "HTTP 403", meta, sender)
             self.assertEqual(len(alerts), 1)
+
+
+class StrictHardwareAndJunkFilterTests(unittest.TestCase):
+    """Фиксы по реальным уведомлениям: заглушки по валютам, слабые GPU, мелочёвка, распродажи, магазины."""
+
+    def setUp(self) -> None:
+        self.ref_now = dt.datetime(2026, 12, 28, 14, 0, tzinfo=monitor.PRAGUE_TZ)
+
+    def _analyze(self, title: str, price: str, desc: str, market: str = "CZ") -> monitor.AnalysisResult:
+        card = make_card(title, price, market_code=market, now_prague=self.ref_now)
+        return monitor.analyze_listing(card, desc)
+
+    # ---- цены и бюджет ----
+    def test_currency_aware_placeholders(self) -> None:
+        for real, amount in (("10 €", 10), ("15 €", 15), ("50 €", 50), ("100 €", 100), ("100 Kč", 100), ("51 Kč", 51)):
+            market = "SK" if "€" in real else "CZ"
+            pr = monitor.parse_price(real, market)
+            self.assertFalse(pr.is_negotiable, real)
+            self.assertEqual(pr.amount, amount)
+        for neg, market in (("5 €", "SK"), ("1 €", "SK"), ("50 Kč", "CZ"), ("10 Kč", "CZ"), ("0 Kč", "CZ"),
+                            ("111 Kč", "CZ"), ("222 €", "SK"), ("1111 Kč", "CZ"), ("Zdarma", "CZ"), ("V texte", "SK")):
+            self.assertTrue(monitor.parse_price(neg, market).is_negotiable, neg)
+
+    def test_budget_bounds(self) -> None:
+        self.assertEqual((monitor.MARKET_BY_CODE["CZ"].min_price, monitor.MARKET_BY_CODE["CZ"].max_price), (12000, 28500))
+        self.assertEqual((monitor.MARKET_BY_CODE["SK"].min_price, monitor.MARKET_BY_CODE["SK"].max_price), (480, 1150))
+        cheap = make_card("Herný PC LYNX Challenger", "379 €", market_code="SK", now_prague=self.ref_now)
+        cand, _ = monitor.evaluate_card_for_processing(cheap, None)
+        self.assertIsNone(cand)
+        thermal = make_card("ARCTIC MX-4 Thermal Compound (45g)", "10 €", market_code="SK", now_prague=self.ref_now)
+        self.assertIsNone(monitor.evaluate_card_for_processing(thermal, None)[0])
+        ok = make_card("R5700 / 32gb / rtx 3080", "27 990 Kč", now_prague=self.ref_now)
+        self.assertIsNotNone(monitor.evaluate_card_for_processing(ok, None)[0])
+
+    def test_freshness_one_day(self) -> None:
+        self.assertEqual(monitor.NEW_AD_MAX_AGE_DAYS, 1)
+        yesterday = make_card("Herní PC RTX 4070", "20 000 Kč", "- [27.12. 2026]", now_prague=self.ref_now)
+        self.assertIsNotNone(monitor.evaluate_card_for_processing(yesterday, None)[0])
+        two_days = make_card("Herní PC RTX 4070", "20 000 Kč", "- [26.12. 2026]", now_prague=self.ref_now)
+        self.assertEqual(monitor.evaluate_card_for_processing(two_days, None), (None, "old_unseen"))
+
+    # ---- DROP ----
+    def test_drop_thermal_paste(self) -> None:
+        self.assertFalse(self._analyze("ARCTIC MX-4 Thermal Compound (45g)", "10 €", "Teplovodivá pasta, cena 10€/ks.", "SK").keep)
+
+    def test_drop_ancient_atom_office_pc(self) -> None:
+        res = self._analyze("Stolný počítač Intel Atom 1.8GHz, 2GB RAM, Win 8.1", "15 €",
+                            "Funkčný počítač, Intel HD Graphics, vhodný na internet.", "SK")
+        self.assertFalse(res.keep)
+
+    def test_drop_lynx_gtx1650(self) -> None:
+        res = self._analyze("Herný PC LYNX Challenger", "379 €",
+                            "Procesor i3-10105F, grafika GTX 1650 4GB, 16GB RAM, SSD 512GB.", "SK")
+        self.assertFalse(res.keep)
+
+    def test_drop_parts_liquidation(self) -> None:
+        desc = ("Prodám několik kvalitních PC komponent. Samsung 990PRO 1TB Cena: 2 500 Kč, "
+                "DDR4 3466 MHz 2x8GB 4000Kč/kus. Osobní předání Praha.")
+        self.assertFalse(self._analyze("PC 2× Samsung 990PRO, DDR4 3466 MHz", "V textu", desc).keep)
+
+    def test_drop_multiple_item_prices_without_gpu(self) -> None:
+        desc = "Herní PC skříň 1500 Kč, zdroj 750W cena 1 200 Kč, RAM 16GB 900 Kč."
+        self.assertFalse(self._analyze("PC díly a sestava", "V textu", desc).keep)
+
+    def test_drop_weak_gpus(self) -> None:
+        for title, price, market in (
+            ("Herný PC Ryzen 5 3600, RTX 2080", "799 €", "SK"),
+            ("Herní PC i5-12400F + RTX 3050", "14 000 Kč", "CZ"),
+            ("Herní PC Ryzen 5 5600 + RTX 3060 12GB", "16 000 Kč", "CZ"),
+            ("Herní PC i5-14400F, RTX 5050", "18 000 Kč", "CZ"),
+            ("Herný PC Ryzen 5 7500F, RX 7600", "600 €", "SK"),
+            ("Herní PC GTX 1660 Super", "13 000 Kč", "CZ"),
+            ("Herní PC RX 6600", "13 000 Kč", "CZ"),
+        ):
+            res = self._analyze(title, price, "Plně funkční, 16GB RAM, SSD 1TB.", market)
+            self.assertFalse(res.keep, title)
+
+    def test_drop_no_pc_context_low_info(self) -> None:
+        self.assertFalse(self._analyze("Samsung Galaxy Tab S9", "15 000 Kč", "Tablet jako nový.").keep)
+
+    # ---- PASS ----
+    def test_pass_shop_build_rtx3080_is_reseller_tier3(self) -> None:
+        res = self._analyze("R5700 / 32gb / rtx 3080", "27 990 Kč",
+                            "Ryzen 7 5700X, 32GB DDR4, RTX 3080 10GB. Záruka: 36 měsíců. Poslední kus.")
+        self.assertTrue(res.keep, res.drop_reason)
+        self.assertTrue(res.is_reseller)
+        self.assertNotEqual(res.tier, 1)
+        self.assertEqual(res.tier, 3)
+
+    def test_pass_private_rtx4060_tier2(self) -> None:
+        res = self._analyze("Herní PC Ryzen 5 5600, RTX 4060 8GB", "17 500 Kč", "Prodám svůj počítač, 16GB RAM, 1TB SSD.")
+        self.assertTrue(res.keep, res.drop_reason)
+        self.assertEqual(res.tier, 2)
+        self.assertIn("RTX 4060", res.signals)
+
+    def test_pass_whitelisted_gpus(self) -> None:
+        for gpu in ("RTX 3060 Ti", "RTX 4060 Ti", "RTX 3070", "RX 6800", "RX 6700 XT", "RTX 5060"):
+            res = self._analyze(f"Herní PC {gpu}", "18 000 Kč", "32GB RAM, Ryzen 5 5600.")
+            self.assertTrue(res.keep, f"{gpu}: {res.drop_reason}")
+
+    def test_pass_past_gtx_with_current_rtx4070(self) -> None:
+        res = self._analyze("Herní PC RTX 4070", "22 000 Kč", "Grafika RTX 4070, dříve GTX 1060. Ryzen 5 7600.")
+        self.assertTrue(res.keep, res.drop_reason)
+        self.assertEqual(res.tier, 1)
+
+    def test_pass_quality_components_phrase_is_not_parts_sale(self) -> None:
+        res = self._analyze("Herní PC RTX 4070", "23 000 Kč", "Herní PC RTX 4070, složeno z kvalitních komponent, Ryzen 7 7700.")
+        self.assertTrue(res.keep, res.drop_reason)
+        self.assertEqual(res.tier, 1)
+
+    def test_pass_short_private_ad_without_gpu(self) -> None:
+        for price in ("1 €", "Dohodou"):
+            card = make_card("Predám herný PC", price, market_code="SK", now_prague=self.ref_now)
+            self.assertTrue(card.price.is_negotiable, price)
+            self.assertIsNotNone(monitor.evaluate_card_for_processing(card, None)[0])
+            res = monitor.analyze_listing(card, "Predám herný PC, dohodou, viac info v správe.")
+            self.assertTrue(res.keep, res.drop_reason)
+            self.assertTrue(res.is_low_info)
+            self.assertEqual(res.tier, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,7 +66,7 @@ HEALTH_ALERT_FAIL_STREAK = 4
 HEALTH_ALERT_COOLDOWN_SEC = 3 * 3600  # Не чаще 1 раза в 3 часа
 
 # Свежесть объявлений
-NEW_AD_MAX_AGE_DAYS = 2
+NEW_AD_MAX_AGE_DAYS = 1
 PRICE_DROP_MAX_AGE_DAYS = 7
 
 USER_AGENTS = [
@@ -100,7 +100,7 @@ MARKETS: tuple[MarketConfig, ...] = (
         feed_url="https://pc.bazos.cz/pc/?hledat=&hlokalita=11000&humkreis=35&cenaod=&cenado=&Submit=Hledat&kitx=ano",
         hlokalita="11000",
         humkreis="35",
-        min_price=8000,
+        min_price=12000,
         max_price=28500,
         drop_threshold=1500,
     ),
@@ -112,7 +112,7 @@ MARKETS: tuple[MarketConfig, ...] = (
         feed_url="https://pc.bazos.sk/pc/?hledat=&hlokalita=81101&humkreis=35&cenaod=&cenado=&Submit=Hledat&kitx=ano",
         hlokalita="81101",
         humkreis="35",
-        min_price=320,
+        min_price=480,
         max_price=1150,
         drop_threshold=50,
     ),
@@ -533,12 +533,14 @@ def normalize_inline(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
-def parse_price(raw_price: str) -> ParsedPrice:
+def parse_price(raw_price: str, market_code: Optional[str] = None) -> ParsedPrice:
     """
     Умный парсер цен Bazoš CZ/SK:
     - Различает разделители тысяч (24.500 Kč, 1 050 €) и копейки (799,99 €).
     - Понимает чешскую/словацкую запись 19 990,- Kč.
-    - Договорные фразы, пустые строки и цены-заглушки (< 150, 111/123/222/1111/1234) помечает is_negotiable=True.
+    - Заглушки строго разделены по валютам:
+        * CZ (Kč): <= 50 Kč и шаблонные 111/123/222/1111/1234
+        * SK (€):  <= 5 €  и шаблонные 111/123/222/1111/1234 (10 €, 15 €, 50 €, 100 € — реальные дешёвые товары!)
     """
     clean_raw = normalize_inline(raw_price or "")
     if not clean_raw:
@@ -574,15 +576,12 @@ def parse_price(raw_price: str) -> ParsedPrice:
     except ValueError:
         return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
 
-    has_eur = bool(re.search(r"(?:eur|€)", lower, flags=re.IGNORECASE))
-    if has_eur:
-        # В евро (SK) заглушки — <= 15 € (1 €, 5 €, 10 €), круглые 50/100 € и 111/123/222/1111/1234 €,
-        # тогда как реальные дешёвые цены вроде 29 €, 65 €, 125 €, 145 € отсекаются по порогу < 320 €
-        if value <= 15 or value in (50, 100) or value in _PLACEHOLDER_EXACT_PRICES:
-            return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
-    else:
-        if value < 150 or value in _PLACEHOLDER_EXACT_PRICES:
-            return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
+    is_sk = (market_code is not None and market_code.upper() == "SK") or bool(
+        re.search(r"(?:eur|€)", lower, flags=re.IGNORECASE)
+    )
+    max_small_placeholder = 5 if is_sk else 50
+    if value <= max_small_placeholder or value in _PLACEHOLDER_EXACT_PRICES:
+        return ParsedPrice(raw=clean_raw, amount=None, is_negotiable=True)
 
     return ParsedPrice(raw=clean_raw, amount=value, is_negotiable=False)
 
@@ -687,6 +686,31 @@ _NON_PC_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("mini pc", re.compile(r"\bmini[\s\-]*pc\b", re.IGNORECASE)),
     ("rack", re.compile(r"\brack\w*\b", re.IGNORECASE)),
     ("server", re.compile(r"\bserver\w*\b", re.IGNORECASE)),
+    (
+        "термопаста/мелочёвка",
+        re.compile(
+            r"(?:"
+            r"thermal\s+compound"
+            r"|thermal\s+paste"
+            r"|\bteplovodiv\w*"
+            r"|\bpast[auy]\b"
+            r"|\bmx[\s\-]*[46]\b"
+            r"|\bchladi[čc]\w*\b"
+            r"|\bventil[áa]tor\w*\b"
+            r"|\bv[ěe]tr[áa]k\w*\b"
+            r"|\bk[áa]bel\w*\b"
+            r"|\badapt[ée]r\w*\b"
+            r"|\bredukc(?:[eií]\w*|i[au])\b"
+            r"|\bpodložk[auy]\b"
+            r"|\bbrašn[auy]\b"
+            r"|\bbatoh\w*\b"
+            r"|\bst[ůuô]l\b"
+            r"|\bžidl[eií]\b"
+            r"|\bstoličk[auy]\b"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 # Слова о настольном ПК / обмене, которые спасают заголовок от бана по не-ПК словам
@@ -702,6 +726,41 @@ _DESKTOP_RESCUE_TITLE_RE = re.compile(
     r"|\bvym[ěe]n[íi]m\s+za\b"
     r"|\bv[ýy]m[ěe]na\s+za\b"
     r")",
+    re.IGNORECASE,
+)
+
+# Обязательный контекст ПК для объявлений "❓ мало инфы" (когда нет карты из белого списка)
+_EXPLICIT_PC_CONTEXT_RE = re.compile(
+    r"(?:\bpc\b|alzapc|gamingpc|hern[íiýy]pc|\bpočítač\w*\b|\bpocitac\w*\b|\bsestav\w*\b|\bzostav\w*\b|\bdesktop\w*\b|\bhern[íiýy]\w*\b|\bgaming\w*\b)",
+    re.IGNORECASE,
+)
+
+# Распродажа комплектующих россыпью (НЕ трогает "složeno z kvalitních komponent" / "postavený z kvalitních komponent")
+_PARTS_LIQUIDATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:prod[áa]m|pred[áa]m)\s+(?:(?:n[ěe]kolik|nieko[ľl]ko|p[áa]r|r[ůu]zn\w+|r[ôo]zn\w+|kvalitn\w+|starš\w+|zbyl\w+)\s+)*(?:pc\s+)?komponent\w*"
+    r"|\brozprod[áa]m\b"
+    r"|\brozpred[áa]m\b"
+    r"|\brozprodej\b"
+    r"|\brozpredaj\b"
+    r"|\bna\s+n[áa]hradn[íié]\s+(?:d[íi]ly|diely)\b"
+    r"|\bna\s+(?:d[íi]ly|diely)\b"
+    r"|\b(?:prodej|predaj)\s+(?:pc\s+)?komponent\w*\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Для подсчёта нескольких отдельных цен в распродажах без карты из белого списка
+_ORIG_OR_DISCOUNT_PRICE_STRIP_RE = re.compile(
+    r"\b(?:p[ůu]vodn[íi]|p[ôo]vodn[áa]|pořizovac[íi]|n[áa]kupn[íi]|sleva|z[ľl]ava|doplatek|příplatek)\b[^.!?\n]{0,35}?\d[\d\s.,]*\s*(?:,-)?\s*(?:kč|kc|czk|€|eur)\b",
+    re.IGNORECASE,
+)
+_PER_UNIT_PRICE_RE = re.compile(
+    r"\b\d[\d\s.,]*\s*(?:,-)?\s*(?:kč|kc|czk|€|eur)\s*/\s*(?:ks|kus\w*)\b",
+    re.IGNORECASE,
+)
+_PRICE_MENTION_RE = re.compile(
+    r"\b\d{1,3}(?:[ .]\d{3}|\d{1,4})\s*(?:,-)?\s*(?:kč|kc|czk|€|eur)(?:\s*/\s*(?:ks|kus\w*))?(?!\w)",
     re.IGNORECASE,
 )
 
@@ -753,9 +812,9 @@ _ANCIENT_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _MODERN_RESCUE_RE = re.compile(
     r"(?:"
-    r"\brtx(?:[\s\-]*[2345]\d{3})?\b"
-    r"|\brx[\s\-]*[679]\d{2,3}\b"
-    r"|\barc[\s\-]+[ab]?\d{3}\b"
+    r"\brtx(?:[\s\-]*[345]\d{3})?\b"
+    r"|\brx[\s\-]*(?:6[789]\d0|7[789]00|90[67]0)\b"
+    r"|\barc[\s\-]*[ab]?\d{3}\b"
     r"|\b(?:ddr5|am5|core\s+ultra|[579]\d00[\s\-]*x3d)\b"
     r"|\b(?:12400|12600|12700|12900|13400|13600|13700|13900|14400|14600|14700|14900)[fk]?\b"
     r"|(?<!i5-)(?<!i5 )(?<!i3-)(?<!i3 )(?<!i7-)(?<!i7 )\b(?:5600|5700|5800|7500|7600|7700|7800|9600|9700|9800)[fxg]?\b"
@@ -763,7 +822,26 @@ _MODERN_RESCUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Вырезание фраз про будущий апгрейд или прошлую комплектацию до конца предложения/скобки перед поиском 🔥 Сигналы
+# Вырезание только фраз про прошлое/сравнение перед проверкой слабых GPU ("dříve GTX 1060", "původně", "upgrade z")
+_PAST_GPU_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\bdř[íi]ve\b"
+    r"|\bpredt[ýy]m\b"
+    r"|\bp[ůu]vodn[ěe]\b"
+    r"|\bp[ôo]vodne\b"
+    r"|\bupgrade\s+z\b"
+    r"|\bupgradov[áa]n[oéy]?\s+z\b"
+    r"|\bpřechod\s+z\b"
+    r"|\bprechod\s+z\b"
+    r"|\bm[íi]sto\s+star[ée]\b"
+    r"|\bnamiesto\s+starej\b"
+    r"|\bv[ýy]konn[ěe]jš[íi]\s+než\b"
+    r"|\bv[ýy]konnejš\w+\s+ako\b"
+    r")[^.!?\n;)]*",
+    re.IGNORECASE,
+)
+
+# Вырезание фраз про будущий апгрейд ИЛИ прошлую комплектацию до конца предложения/скобки перед поиском 🔥 Сигналы и Whitelist
 _UPGRADE_OR_PAST_CLAUSE_RE = re.compile(
     r"(?:"
     r"\bpodporuje\b"
@@ -779,27 +857,133 @@ _UPGRADE_OR_PAST_CLAUSE_RE = re.compile(
     r"|\bp[ôo]vodne\b"
     r"|\bdř[íi]ve\b"
     r"|\bpredt[ýy]m\b"
+    r"|\bpřechod\s+z\b"
+    r"|\bprechod\s+z\b"
     r")[^.!?\n;)]*",
     re.IGNORECASE,
 )
 
+# Белый список актуальных видеокарт (наличие любой из них защищает объявление от отсева по слабым/встроенным GPU)
+_ALLOWED_GPU_WHITELIST_RE = re.compile(
+    r"(?:"
+    r"\b(?:rtx[\s\-]*)?3060[\s\-]*ti\b"
+    r"|\b(?:rtx[\s\-]*)?30(?:70|80|90)(?:[\s\-]*ti)?\b(?![\s\-]*mhz\b)"
+    r"|\b(?:rtx[\s\-]*)?40(?:60|70|80|90)(?:[\s\-]*(?:ti|s(?:uper)?))*\b(?![\s\-]*mhz\b)"
+    r"|\b(?:rtx[\s\-]*)?50(?:60|70|80|90)(?:[\s\-]*(?:ti|s(?:uper)?))*\b(?![\s\-]*mhz\b)"
+    r"|\b(?:rx[\s\-]*)?67[05]0[\s\-]*xt\b"
+    r"|\b(?:rx[\s\-]*)?6800(?:[\s\-]*xt)?\b(?![\s\-]*(?:mhz|mt|k)\b)"
+    r"|\b(?:rx[\s\-]*)?69[05]0(?:[\s\-]*xt)?\b"
+    r"|\b(?:rx[\s\-]*)?7700[\s\-]*xt\b"
+    r"|\b(?:rx[\s\-]*)?7800[\s\-]*xt\b"
+    r"|\b(?:rx[\s\-]*7900(?:[\s\-]*(?:gre|xtx|xt))?|7900[\s\-]*(?:gre|xtx|xt))\b"
+    r"|\b(?:rx[\s\-]*)?9060[\s\-]*xt\b"
+    r"|\b(?:rx[\s\-]*)?9070(?:[\s\-]*xt)?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Жёсткий отсев слабых/устаревших видеокарт, встроенной графики и древних офисных сборок
+# (срабатывает ТОЛЬКО если в объявлении нет карты из белого списка)
+_WEAK_OR_MISSING_GPU_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "GTX",
+        re.compile(
+            r"(?:\bgtx[\s\-]*\d{3,4}(?:[\s\-]*(?:ti|s(?:uper)?))?\b|\b(?:[456789]\d0|10\d0|16[356]0)[\s\-]*gtx\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "GT 710/730/1030",
+        re.compile(r"\b(?:geforce[\s\-]+|nvidia[\s\-]+)?gt[\s\-]*(?:[67][1234]0|1030)\b", re.IGNORECASE),
+    ),
+    (
+        "RTX 20xx",
+        re.compile(
+            r"\b(?:(?:rtx|geforce)[\s\-]*20[5678]0(?:[\s\-]*(?:ti|s(?:uper)?))?|20[678]0[\s\-]*(?:ti|super))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("RTX 3050", re.compile(r"\b(?:rtx|geforce)[\s\-]*3050(?:[\s\-]*ti)?\b", re.IGNORECASE)),
+    (
+        "RTX 3060 (без Ti)",
+        re.compile(r"\b(?:(?:rtx|geforce)[\s\-]*3060|3060[\s\-]*12\s*gb)\b(?![\s\-]*ti\b)", re.IGNORECASE),
+    ),
+    ("RTX 5050", re.compile(r"\b(?:rtx|geforce)[\s\-]*5050\b", re.IGNORECASE)),
+    (
+        "RX 4xx/5xx",
+        re.compile(r"\b(?:radeon[\s\-]*)?rx[\s\-]*(?:4[6789]0|5[56789]0)(?:[\s\-]*xtx?)?\b", re.IGNORECASE),
+    ),
+    (
+        "RX 5500/5600/5700",
+        re.compile(r"\b(?:radeon[\s\-]*)?rx[\s\-]*5[567]00(?:[\s\-]*xt)?\b|\b5[567]00[\s\-]*xt\b", re.IGNORECASE),
+    ),
+    (
+        "RX 6400-6650",
+        re.compile(
+            r"\b(?:radeon[\s\-]*)?rx[\s\-]*6(?:400|500|600|650)(?:[\s\-]*xt)?\b|\b6(?:500|600|650)[\s\-]*xt\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "RX 7600",
+        re.compile(
+            r"\b(?:radeon[\s\-]*)?rx[\s\-]*7600(?:[\s\-]*xt)?\b|\bradeon[\s\-]+7600(?:[\s\-]*xt)?\b|\b7600[\s\-]*xt\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "старая Radeon HD/R9",
+        re.compile(r"\b(?:radeon|ati)\s+(?:hd\s*\d{4}|r[579]\s*\d{3}\w*)\b", re.IGNORECASE),
+    ),
+    (
+        "встроенная/отсутствующая GPU",
+        re.compile(
+            r"(?:"
+            r"\bbez\s+(?:dedikovan[ée]j?\s+|samostatn[ée]j?\s+)?(?:grafick[ée]j?\s+karty|gpu|gk|grafik[yi]|grafi[cč]ky)\b"
+            r"|\bintegrovan[áa]\b"
+            r"|\bs\s+integrovanou\s+grafik\w*\b"
+            r"|\bintel\s+(?:hd|uhd)\b"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "древний офисный ПК/CPU/RAM",
+        re.compile(
+            r"(?:"
+            r"\bintel\s+atom\b"
+            r"|\batom\s+[xzncd]?\d"
+            r"|\b(?:celeron|pentium|athlon|sempron|phenom)\w*\b"
+            r"|\bkancel[áa][řr]sk[ýyéá]\b"
+            r"|\b[24]\s*gb\s*(?:ddr\d\s*)?ram\b"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
 # Умные сигналы: (label, regex, is_tier1_hardware)
-# Важно: RX 7600 и Ryzen 5 7600 строго разведены!
+# Важно: RX 7600 и Ryzen 5 7600 строго разведены, а обычная RTX 4060 у частников идёт в Tier 2 (is_tier1_hardware=False)!
 _GPU_SIGNAL_SPECS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+    ("RTX 5090", re.compile(r"\b(?:rtx[\s\-]*)?5090\b(?![\s\-]*mhz\b)", re.IGNORECASE), True),
     ("RTX 5080", re.compile(r"\b(?:rtx[\s\-]*)?5080\b(?![\s\-]*mhz\b)", re.IGNORECASE), True),
     ("RTX 5070 Ti", re.compile(r"\b(?:rtx[\s\-]*)?5070[\s\-]*ti\b", re.IGNORECASE), True),
     ("RTX 5070", re.compile(r"\b(?:rtx[\s\-]*)?5070\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), True),
     ("RTX 5060 Ti", re.compile(r"\b(?:rtx[\s\-]*)?5060[\s\-]*ti\b", re.IGNORECASE), True),
+    ("RTX 5060", re.compile(r"\b(?:rtx[\s\-]*)?5060\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), False),
+    ("RTX 4090", re.compile(r"\b(?:rtx[\s\-]*)?4090\b(?![\s\-]*mhz\b)", re.IGNORECASE), True),
     ("RTX 4080", re.compile(r"\b(?:rtx[\s\-]*)?4080(?:[\s\-]*s(?:uper)?)?\b", re.IGNORECASE), True),
     ("RTX 4070 Ti", re.compile(r"\b(?:rtx[\s\-]*)?4070[\s\-]*ti(?:[\s\-]*s(?:uper)?)?\b", re.IGNORECASE), True),
     ("RTX 4070 Super", re.compile(r"\b(?:rtx[\s\-]*)?4070[\s\-]*s(?:uper)?\b", re.IGNORECASE), True),
     ("RTX 4070", re.compile(r"\b(?:rtx[\s\-]*)?4070\b(?![\s\-]*(?:ti|s(?:uper)?|mhz)\b)", re.IGNORECASE), True),
     ("RTX 4060 Ti", re.compile(r"\b(?:rtx[\s\-]*)?4060[\s\-]*ti\b", re.IGNORECASE), False),
+    ("RTX 4060", re.compile(r"\b(?:rtx[\s\-]*)?4060\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), False),
     ("RTX 3090", re.compile(r"\b(?:rtx[\s\-]*)?3090(?:[\s\-]*ti)?\b", re.IGNORECASE), True),
     ("RTX 3080 Ti", re.compile(r"\b(?:rtx[\s\-]*)?3080[\s\-]*ti\b", re.IGNORECASE), True),
     ("RTX 3080", re.compile(r"\b(?:rtx[\s\-]*)?3080\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), True),
     ("RTX 3070 Ti", re.compile(r"\b(?:rtx[\s\-]*)?3070[\s\-]*ti\b", re.IGNORECASE), True),
     ("RTX 3070", re.compile(r"\b(?:rtx[\s\-]*)?3070\b(?![\s\-]*(?:ti|mhz)\b)", re.IGNORECASE), True),
+    ("RTX 3060 Ti", re.compile(r"\b(?:rtx[\s\-]*)?3060[\s\-]*ti\b", re.IGNORECASE), False),
     ("RX 9070 XT", re.compile(r"\b(?:rx[\s\-]*)?9070[\s\-]*xt\b", re.IGNORECASE), True),
     ("RX 9070", re.compile(r"\b(?:rx[\s\-]*)?9070\b(?![\s\-]*xt\b)", re.IGNORECASE), True),
     ("RX 9060 XT", re.compile(r"\b(?:rx[\s\-]*)?9060[\s\-]*xt\b", re.IGNORECASE), True),
@@ -848,17 +1032,6 @@ _CPU_PLATFORM_SIGNAL_SPECS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     ("akvárko", re.compile(r"\bakv[aá]r(?:ko|i\w*|ium)\b", re.IGNORECASE), False),
 )
 
-# Начальные / бюджетные видеокарты (для Tier 3, если нет топового железа)
-_ENTRY_GPU_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("RX 7600", re.compile(r"\b(?:radeon[\s\-]*)?rx[\s\-]*7600(?:[\s\-]*xt)?\b|\bradeon[\s\-]+7600\b", re.IGNORECASE)),
-    ("RX 6600", re.compile(r"\brx[\s\-]*66[05]0(?:[\s\-]*xt)?\b", re.IGNORECASE)),
-    ("RTX 4060", re.compile(r"\brtx[\s\-]*4060\b(?![\s\-]*ti\b)", re.IGNORECASE)),
-    ("RTX 5050", re.compile(r"\brtx[\s\-]*5050\b", re.IGNORECASE)),
-    ("RTX 3050", re.compile(r"\brtx[\s\-]*3050\b", re.IGNORECASE)),
-    ("RTX 20xx", re.compile(r"\brtx[\s\-]*20[678]0(?:[\s\-]*(?:ti|s(?:uper)?))?\b", re.IGNORECASE)),
-    ("GTX 16xx/10xx", re.compile(r"\bgtx[\s\-]*1[06]\d0(?:[\s\-]*(?:ti|s(?:uper)?))?\b", re.IGNORECASE)),
-)
-
 # Распознавание наличия хотя бы какого-то CPU или GPU (чтобы понять, когда инфы мало)
 _ANY_KNOWN_GPU_RE = re.compile(
     r"\b(?:rtx[\s\-]*\d{4}|gtx[\s\-]*\d{3,4}|rx[\s\-]*\d{3,4}|radeon[\s\-]+\w+|arc[\s\-]*[ab]\d{3}|geforce)\b",
@@ -869,7 +1042,7 @@ _ANY_KNOWN_CPU_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Перекуп / сборщик (не банить, а тихо помечать)
+# Перекуп / магазин / сборщик (не банить, а тихо помечать 🏪 и отправлять в Tier 3 без звука)
 _RESELLER_RE = re.compile(
     r"(?:"
     r"uk[áa][zž]kou\s+hrate[lľ]nosti"
@@ -884,14 +1057,18 @@ _RESELLER_RE = re.compile(
     r"|ďalšie\s+inzer[áa]ty"
     r"|v[íi]ce\s+kus[ůu]"
     r"|viac\s+kusov"
+    r"|\bposledn[íiýy]\s+kus\b"
     r"|nov[ěe]\s+(?:postaven\w*|sestaven\w*)"
     r"|novo\s+(?:postaven\w*|poskladan\w*)"
+    r"|\bnov[ýyéá]\s+s[eo]\s+z[áa]rukou\b"
     r"|\bfakt[uú]r[auy]?\b"
+    r"|\bda[ňn]ov[ýy]\s+doklad\b"
     r"|možnost[íi]?\s+odpočtu"
     r"|odpočet\s+dph"
     r"|\bdph\b"
-    r"|\bz[áa]ruka\s*(?:24|12)\b"
+    r"|\bz[áa]ruka\s*:?\s*(?:12|24|36)(?:\s*(?:m[ěe]s[íi]c\w*|mesiac\w*))?\b"
     r"|\bsklad(?:em|om)\b"
+    r"|\bna\s+sklad[ěe]\b"
     r"|\bičo\b"
     r"|\bs\.\s*r\.\s*o\."
     r"|\bvystav[íi]m\s+doklad\b"
@@ -942,7 +1119,7 @@ def check_title_pre_detail(title: str) -> tuple[bool, Optional[str], bool, Optio
     if _WANTED_TITLE_RE.search(norm_title) and not _SELLING_TITLE_RE.search(norm_title):
         return False, "скупка/поиск в заголовке", False, None
 
-    # 2. Явный не-ПК в заголовке (только если нет слов о настольном ПК или обмене)
+    # 2. Явный не-ПК / мелочёвка в заголовке (только если нет слов о настольном ПК или обмене)
     if not _DESKTOP_RESCUE_TITLE_RE.search(norm_title):
         for label, pattern in _NON_PC_TITLE_PATTERNS:
             if pattern.search(norm_title):
@@ -979,8 +1156,21 @@ def check_title_pre_detail(title: str) -> tuple[bool, Optional[str], bool, Optio
     return True, None, maybe_part, ancient_hit
 
 
+def strip_past_gpu_clauses(text: str) -> str:
+    return _PAST_GPU_CLAUSE_RE.sub(" ", text)
+
+
 def strip_upgrade_clauses(text: str) -> str:
     return _UPGRADE_OR_PAST_CLAUSE_RE.sub(" ", text)
+
+
+def has_multiple_item_prices(description: str) -> bool:
+    """Детект прайс-листов россыпью (2+ отдельных цен или цена за штуку /ks, /kus)."""
+    cleaned = _ORIG_OR_DISCOUNT_PRICE_STRIP_RE.sub(" ", description)
+    if _PER_UNIT_PRICE_RE.search(cleaned):
+        return True
+    mentions = _PRICE_MENTION_RE.findall(cleaned)
+    return len(mentions) >= 2
 
 
 def analyze_listing(
@@ -990,10 +1180,11 @@ def analyze_listing(
     trigger: str = "new",
 ) -> AnalysisResult:
     """
-    Полный Recall-First анализ заголовка + описания:
-    - Описание НИКОГДА не банится стоп-словами.
-    - Древний хлам в заголовке банится ТОЛЬКО если ни в заголовке, ни в описании нет современного железа.
-    - Собирает сигналы (после вырезания фраз про апгрейд/прошлое), нюансы, перекупов и определяет Tier 1/2/3.
+    Полный анализ заголовка + описания:
+    - Отсекает распродажи комплектующих россыпью и мелочёвку без контекста ПК.
+    - Жёстко отсекает слабые/устаревшие видеокарты, встроенную графику и древние офисные CPU/RAM,
+      ТОЛЬКО если нет актуальной карты из белого списка (от RTX 4060 / RTX 3060 Ti и выше).
+    - Короткие объявления частников о продаже ПК без указания карты ("Predám herný PC, dohodou") пропускает с ❓ мало инфы.
     """
     norm_title = normalize_inline(card.title)
     norm_desc = normalize_inline(description)
@@ -1003,11 +1194,32 @@ def analyze_listing(
     if not keep:
         return AnalysisResult(keep=False, drop_reason=drop_reason)
 
+    # Распродажа запчастей россыпью ("Prodám několik kvalitních PC komponent...", "rozprodám", "na díly")
+    if _PARTS_LIQUIDATION_RE.search(combined):
+        return AnalysisResult(keep=False, drop_reason="распродажа комплектующих россыпью")
+
     if ancient_hit and not _MODERN_RESCUE_RE.search(combined):
         return AnalysisResult(keep=False, drop_reason=f"древний ПК в заголовке ({ancient_hit})")
 
     # Копия текста без фраз про будущий апгрейд ("podporuje 5800X3D") и прошлое ("dříve GTX 1060")
     active_specs_text = strip_upgrade_clauses(combined)
+    # Копия текста без фраз про прошлое ("dříve GTX 1060", "upgrade z") для проверки слабых GPU
+    current_gpu_text = strip_past_gpu_clauses(combined)
+
+    has_whitelisted_gpu = bool(_ALLOWED_GPU_WHITELIST_RE.search(active_specs_text))
+    if not has_whitelisted_gpu:
+        # 1. Слабые/устаревшие GPU, встроенная графика, офисные Atom/Celeron/Pentium/2-4GB RAM
+        for weak_label, weak_pattern in _WEAK_OR_MISSING_GPU_PATTERNS:
+            if weak_pattern.search(current_gpu_text):
+                return AnalysisResult(keep=False, drop_reason=f"слабое/офисное железо ({weak_label})")
+
+        # 2. Несколько цен на разные позиции или цена за штуку (/ks, /kus) без карты из белого списка
+        if has_multiple_item_prices(norm_desc):
+            return AnalysisResult(keep=False, drop_reason="прайс-лист нескольких товаров без актуальной GPU")
+
+        # 3. Обязательный контекст компьютера (чтобы не пролезала мелочёвка без слова PC/počítač/herní)
+        if not _EXPLICIT_PC_CONTEXT_RE.search(combined):
+            return AnalysisResult(keep=False, drop_reason="нет контекста ПК и нет актуальной GPU")
 
     signals: list[str] = []
     has_top_hw = False
@@ -1024,13 +1236,7 @@ def analyze_listing(
             if is_top:
                 has_top_hw = True
 
-    # Проверка начальных GPU (включая RX 7600 отдельно от Ryzen 5 7600)
-    entry_gpus: list[str] = []
-    for label, pattern in _ENTRY_GPU_PATTERNS:
-        if pattern.search(active_specs_text):
-            entry_gpus.append(label)
-
-    # Перекуп / сборщик
+    # Перекуп / магазин / сборщик
     is_reseller = bool(_RESELLER_RE.search(combined))
 
     # Нюансы
@@ -1057,11 +1263,11 @@ def analyze_listing(
     has_any_cpu = bool(_ANY_KNOWN_CPU_RE.search(active_specs_text))
     is_low_info = (not has_any_gpu and not has_any_cpu) or (not has_any_gpu and len(norm_desc) < 70)
 
-    # Классификация Tier 1 / Tier 2 / Tier 3
+    # Классификация Tier 1 / Tier 2 / Tier 3 (обычная RTX 4060 у частников -> Tier 2!)
     if has_top_hw and not is_reseller and not maybe_part:
         tier = 1
         tier_label = "🚨 ТОП-ЛОТ"
-    elif is_reseller or maybe_part or (entry_gpus and not has_top_hw and trigger not in ("into_budget", "price_drop")):
+    elif is_reseller or maybe_part:
         tier = 3
         tier_label = "🟡 ПРОВЕРЬ"
     else:
@@ -1333,7 +1539,7 @@ class BazosScraper:
 
             price_el = item.select_one(".inzeratycena")
             raw_price = price_el.get_text(" ", strip=True) if price_el else ""
-            parsed_price = parse_price(raw_price)
+            parsed_price = parse_price(raw_price, market.code)
 
             lok_el = item.select_one(".inzeratylok")
             lok_lines = [normalize_inline(s) for s in lok_el.stripped_strings] if lok_el else []
